@@ -1695,15 +1695,9 @@ const start = async (): Promise<void> => {
   });
 };
 
-/**
- * Drain in-flight handlers, flush state, and close cleanly so a Railway redeploy
- * doesn't drop work or force a QR re-pair. We end() the socket (drops the
- * connection) rather than logout() (which would unlink the device and re-pair).
- */
-export const shutdown = async (signal: string): Promise<void> => {
-  if (shuttingDown) {
-    return;
-  }
+let stopping: Promise<void> | null = null;
+
+const runShutdown = async (signal: string): Promise<void> => {
   shuttingDown = true;
   logger.info({ signal }, "shutting down: draining in-flight work");
   const deadline = Date.now() + SHUTDOWN_DRAIN_MS;
@@ -1740,6 +1734,17 @@ export const shutdown = async (signal: string): Promise<void> => {
     // best-effort
   }
   logger.info("shutdown complete");
+};
+
+/**
+ * Drain in-flight handlers, flush state, and close cleanly so a Railway redeploy
+ * doesn't drop work or force a QR re-pair. We end() the socket (drops the
+ * connection) rather than logout() (which would unlink the device and re-pair).
+ * Every caller gets the same shutdown, so a second signal can't cut it short.
+ */
+export const shutdown = (signal: string): Promise<void> => {
+  stopping ??= runShutdown(signal);
+  return stopping;
 };
 
 /**

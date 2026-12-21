@@ -257,3 +257,29 @@ test("the bot's own reply in the self-chat is never answered", async () => {
   assert.equal(echoes.length, 1);
   assert.equal(t.asks.length, 1);
 });
+
+// Last: it shuts the bridge down.
+test("while shutting down, new messages are recorded but not answered", async () => {
+  const turn = Promise.withResolvers<string>();
+  t.eve.reply = () => turn.promise;
+  const answered = t.receive(groupMessage(`@${BOT} last question`));
+  await waitFor(() => t.asks.length === 1, "the turn to start");
+  let secondDone = false;
+  const stopped = t.bridge.shutdown("SIGTERM");
+  const second = async () => {
+    await t.bridge.shutdown("SIGINT");
+    secondDone = true;
+  };
+  const secondStopped = second();
+
+  await t.receive(groupMessage(`@${BOT} asked during shutdown`));
+  const rows = await t.messages();
+  assert.ok(rows.some((x) => x.includes("asked during shutdown")));
+  assert.equal(t.asks.length, 1);
+  // A second signal waits for the same shutdown instead of cutting it short.
+  assert.equal(secondDone, false);
+
+  turn.resolve("last answer");
+  await Promise.all([answered, stopped, secondStopped]);
+  assert.equal(t.sentTexts().at(-1), "last answer");
+});
