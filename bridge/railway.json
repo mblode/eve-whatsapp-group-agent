@@ -4,7 +4,7 @@
     "builder": "RAILPACK"
   },
   "deploy": {
-    "startCommand": "npm start",
+    "startCommand": "node --import tsx main.ts",
     "healthcheckPath": "/health",
     "healthcheckTimeout": 300,
     "drainingSeconds": 15,
