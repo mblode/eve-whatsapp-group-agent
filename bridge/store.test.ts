@@ -165,14 +165,29 @@ test("an unreadable memory file is an error, not empty memory", async () => {
   await withStore(async (store, dir) => {
     assert.deepEqual(await store.readMemory("g@g.us"), {});
     await store.writeMemory("g@g.us", "lore", "kept", "A", "test");
-    const file = path.join(dir, "memory", "g_g_us.json");
-    const damaged = readFileSync(file, "utf-8").slice(0, -3);
-    writeFileSync(file, damaged);
-    await assert.rejects(store.readMemory("g@g.us"));
-    // The next save must not replace what is left of the file.
-    await assert.rejects(
-      store.writeMemory("g@g.us", "members", "new", "A", "test")
+    const memoryDir = path.join(dir, "memory");
+    const saved = readFileSync(path.join(memoryDir, "g_g_us.json"), "utf-8");
+    const refusesToTouch = async (damaged: string, i: number) => {
+      const jid = `damaged${i}@g.us`;
+      const file = path.join(memoryDir, `damaged${i}_g_us.json`);
+      writeFileSync(file, damaged);
+      await assert.rejects(store.readMemory(jid), damaged);
+      // The next save must not replace what is left of the file.
+      await assert.rejects(
+        store.writeMemory(jid, "members", "new", "A", "test"),
+        damaged
+      );
+      assert.equal(readFileSync(file, "utf-8"), damaged);
+    };
+    await Promise.all(
+      [
+        saved.slice(0, -3),
+        "",
+        "null",
+        '"kept"',
+        '["kept"]',
+        '{"memory":{"lore":"kept"}}',
+      ].map(refusesToTouch)
     );
-    assert.equal(readFileSync(file, "utf-8"), damaged);
   });
 });

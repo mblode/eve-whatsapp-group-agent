@@ -111,6 +111,12 @@ const ensure = async (dir: string): Promise<void> => {
   await mkdir(dir, { recursive: true });
 };
 
+const isMemory = (value: unknown): value is Memory =>
+  typeof value === "object" &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.values(value).every((content) => typeof content === "string");
+
 const parseLines = <T>(raw: string): T[] =>
   raw
     .split("\n")
@@ -262,8 +268,11 @@ export const createStore = (
   const readMemory = async (jid: string): Promise<Memory> => {
     const file = path.join(memoryDir, `${safe(jid)}.json`);
     try {
-      const obj = JSON.parse(await readFile(file, "utf-8")) as unknown;
-      return obj && typeof obj === "object" ? (obj as Memory) : {};
+      const stored = JSON.parse(await readFile(file, "utf-8")) as unknown;
+      if (!isMemory(stored)) {
+        throw new Error(`${file} does not hold a map of category to text`);
+      }
+      return stored;
     } catch (error) {
       // Only a missing file means "nothing stored". Reporting an unreadable one
       // as empty would let the next save overwrite every other category.
