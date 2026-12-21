@@ -139,15 +139,16 @@ export const categorizeDocument = (
  * Flatten an office/OpenDocument body XML to rough plain text. Paragraph, row
  * and line-break boundaries become newlines; all other tags are dropped and the
  * common XML entities decoded. Best-effort: enough to read/summarise, not a
- * faithful render.
+ * faithful render. Every pattern here stays linear on any input: a run of
+ * megabytes of spaces or "<" must not stall the event loop.
  */
 export const xmlToText = (xml: string): string =>
   xml
     .replaceAll(
-      /<\/(?:w:p|a:p|text:p|text:h)>|<\/tr>|<w:br\b[^>]*\/?>|<br\b[^>]*\/?>/gu,
+      /<\/(?:w:p|a:p|text:p|text:h)>|<\/tr>|<w:br\b[^<>]*>|<br\b[^<>]*>/gu,
       "\n"
     )
-    .replaceAll(/<[^>]+>/gu, "")
+    .replaceAll(/<[^<>]+>/gu, "")
     .replaceAll("&lt;", "<")
     .replaceAll("&gt;", ">")
     .replaceAll("&quot;", '"')
@@ -156,12 +157,20 @@ export const xmlToText = (xml: string): string =>
       String.fromCodePoint(Number(dec))
     )
     .replaceAll("&amp;", "&")
-    .replaceAll(/[ \t]+\n/gu, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
     .replaceAll(/\n{3,}/gu, "\n\n")
     .trim();
 
 // Bound the extracted text so a huge doc can't blow the agent's token budget.
 const MAX_DOC_TEXT_CHARS = 100_000;
+/**
+ * Inflate cap for one office container, across every entry we read. A docx body
+ * is a few MB at most, but a small zip can inflate to gigabytes, in one entry or
+ * spread over thousands.
+ */
+const MAX_ZIP_BYTES = 32 * 1024 * 1024;
 
 const clampText = (text: string): string =>
   text.length > MAX_DOC_TEXT_CHARS
@@ -171,8 +180,22 @@ const clampText = (text: string): string =>
 /** Decode an office container to text, or null if no readable body is found. */
 const extractOfficeText = (buf: Uint8Array, ext: string): string | null => {
   let files: Record<string, Uint8Array>;
+  let inflated = 0;
   try {
-    files = unzipSync(buf);
+    files = unzipSync(buf, {
+      // Runs before an entry is inflated: skip what we never read (images,
+      // styles), then whatever would take the total past the cap.
+      filter: ({ name, originalSize }) => {
+        if (
+          officeBodyEntries(ext, [name]).length === 0 ||
+          inflated + originalSize > MAX_ZIP_BYTES
+        ) {
+          return false;
+        }
+        inflated += originalSize;
+        return true;
+      },
+    });
   } catch {
     return null;
   }
@@ -247,7 +270,10 @@ export const pdfPageCount = (buf: Uint8Array): number | null => {
   }
   // Linearized ("fast web view") PDFs carry the total page count as `/N` in the
   // first-object dict — readable even when the body uses object streams.
-  const linearized = /\/Linearized\b[^>]*?\/N\s+(?<n>\d+)/su.exec(s);
+  // The spec puts that dict in the first 1024 bytes, which also bounds the scan.
+  const linearized = /\/Linearized\b[^>]*?\/N\s+(?<n>\d+)/su.exec(
+    s.slice(0, 1024)
+  );
   if (linearized?.groups?.n) {
     return Number(linearized.groups.n);
   }

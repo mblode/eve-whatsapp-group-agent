@@ -69,11 +69,33 @@ test("extractDocumentText returns null when the office body is empty/missing", (
   assert.equal(extractDocumentText(docx, null, "empty.docx"), null);
 });
 
+test("an office zip is capped on its total inflated size", () => {
+  // Three slides of 12MB each: every one passes alone, together they are 36MB.
+  const slide = strToU8(`<a:p>slide</a:p>${" ".repeat(12 * 1024 * 1024)}`);
+  const pptx = zipSync({
+    // Not a body entry, so it is skipped and spends none of the cap.
+    "ppt/media/image1.png": new Uint8Array(20 * 1024 * 1024),
+    "ppt/slides/slide1.xml": slide,
+    "ppt/slides/slide2.xml": slide,
+    "ppt/slides/slide3.xml": slide,
+  });
+  assert.equal(extractDocumentText(pptx, null, "big.pptx"), "slide\n\nslide");
+});
+
 test("xmlToText turns paragraph breaks into newlines and decodes entities", () => {
   assert.equal(
     xmlToText("<w:p><w:t>a &amp; b</w:t></w:p><w:p><w:t>c</w:t></w:p>"),
     "a & b\nc"
   );
+});
+
+test("document scans stay fast on long repetitive input", () => {
+  const started = performance.now();
+  assert.equal(xmlToText(`a${" ".repeat(200_000)}b`).length, 200_002);
+  xmlToText("<".repeat(200_000));
+  pdfPageCount(strToU8("/Linearized ".repeat(20_000)));
+  // Quadratic scanning takes many seconds here; linear, milliseconds.
+  assert.ok(performance.now() - started < 1000);
 });
 
 test("pdfPageCount tallies /Type /Page in a flat (non-object-stream) PDF", () => {
