@@ -272,14 +272,17 @@ test("while shutting down, new messages are recorded but not answered", async ()
   };
   const secondStopped = second();
 
-  await t.receive(groupMessage(`@${BOT} asked during shutdown`));
-  const rows = await t.messages();
-  assert.ok(rows.some((x) => x.includes("asked during shutdown")));
-  assert.equal(t.asks.length, 1);
+  // Not awaited yet: were it answered, it would queue behind the held turn.
+  const late = t.receive(groupMessage(`@${BOT} asked during shutdown`));
+  await waitFor(async () => {
+    const rows = await t.messages();
+    return rows.some((x) => x.includes("asked during shutdown"));
+  }, "the late message to be recorded");
   // A second signal waits for the same shutdown instead of cutting it short.
   assert.equal(secondDone, false);
 
   turn.resolve("last answer");
-  await Promise.all([answered, stopped, secondStopped]);
+  await Promise.all([answered, late, stopped, secondStopped]);
+  assert.equal(t.asks.length, 1);
   assert.equal(t.sentTexts().at(-1), "last answer");
 });

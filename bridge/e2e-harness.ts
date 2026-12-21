@@ -41,11 +41,11 @@ const freePort = async (): Promise<number> => {
 
 /** Poll until `check` passes; for the bridge's fire-and-forget work. */
 export const waitFor = async (
-  check: () => boolean,
+  check: () => boolean | Promise<boolean>,
   what: string,
   deadline = Date.now() + 5000
 ): Promise<void> => {
-  if (check()) {
+  if (await check()) {
     return;
   }
   if (Date.now() > deadline) {
