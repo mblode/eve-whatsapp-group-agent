@@ -44,6 +44,16 @@ const secretMatches = (provided: string, expected: string): boolean => {
   return timingSafeEqual(a, b);
 };
 
+/** A body we refuse to read; `status` is what the caller gets back. */
+class BodyError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "BodyError";
+    this.status = status;
+  }
+}
+
 /** Collect a request body, capped at MAX_BODY, and parse it as JSON. */
 const readJson = (req: IncomingMessage): Promise<Record<string, unknown>> =>
   // oxlint-disable-next-line avoid-new
@@ -53,25 +63,45 @@ const readJson = (req: IncomingMessage): Promise<Record<string, unknown>> =>
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
       if (size > MAX_BODY) {
-        reject(new Error("request body too large"));
-        req.destroy();
+        // Drop what was read and discard the rest as it arrives. Destroying the
+        // request here resets the connection, so the caller never sees the 413.
+        chunks.length = 0;
+        reject(new BodyError(413, "request body too large"));
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      // Already refused with a 413; there is nothing left to parse.
+      if (size > MAX_BODY) {
+        return;
+      }
       const raw = Buffer.concat(chunks).toString("utf-8");
       if (!raw) {
         return resolve({});
       }
+      let parsed: unknown;
       try {
-        resolve(JSON.parse(raw));
+        parsed = JSON.parse(raw);
       } catch {
-        reject(new Error("invalid JSON body"));
+        reject(new BodyError(400, "invalid JSON body"));
+        return;
       }
+      if (typeof parsed !== "object" || parsed === null) {
+        reject(new BodyError(400, "JSON body must be an object"));
+        return;
+      }
+      resolve(parsed as Record<string, unknown>);
     });
     req.on("error", reject);
   });
+
+/**
+ * The request target, or null when it doesn't parse. Never throws: the handler
+ * reads this before its try and before the secret check.
+ */
+const requestUrl = (req: IncomingMessage): URL | null =>
+  URL.parse(req.url ?? "", "http://localhost");
 
 /** Clamp `n` from the query string into [min, max], falling back to `def`. */
 const clampN = (
@@ -405,7 +435,10 @@ export const startServer = ({
   onSend,
 }: StartServerArgs): Server => {
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "", "http://localhost");
+    const url = requestUrl(req);
+    if (!url) {
+      return send(res, 400, { error: "invalid url" });
+    }
     try {
       // Health is unauthenticated so platform probes don't need the secret.
       // Always 200 (process liveness) so a deploy isn't failed while the
@@ -471,6 +504,9 @@ export const startServer = ({
 
       return send(res, 404, { error: "not found" });
     } catch (error) {
+      if (error instanceof BodyError) {
+        return send(res, error.status, { error: error.message });
+      }
       logger.error(
         { error, method: req.method, path: url.pathname },
         "bridge api error"
