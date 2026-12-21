@@ -17,7 +17,7 @@ Install both packages first: `npm install` (root, Node 24) and `cd bridge && npm
 - `npm run build` — eve build (Vercel output)
 - `cd bridge && npm test` — bridge unit tests (`tsx --test`); `cd bridge && npm run typecheck` — bridge tsc
 
-Run `npm test` and `npm run typecheck` before committing.
+Run `npm test` and `npm run typecheck` before committing. CI (`.github/workflows/ci.yml`) runs typecheck, tests, lint and build for the root and typecheck and tests for `bridge/` on every pull request.
 
 ## Make it yours
 
