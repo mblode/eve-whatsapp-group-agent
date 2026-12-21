@@ -264,8 +264,13 @@ export const createStore = (
     try {
       const obj = JSON.parse(await readFile(file, "utf-8")) as unknown;
       return obj && typeof obj === "object" ? (obj as Memory) : {};
-    } catch {
-      return {};
+    } catch (error) {
+      // Only a missing file means "nothing stored". Reporting an unreadable one
+      // as empty would let the next save overwrite every other category.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return {};
+      }
+      throw error;
     }
   };
 

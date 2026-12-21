@@ -4,15 +4,18 @@ import type { GroupMemoryCategory } from "#lib/memory-categories.js";
 /**
  * Per-group long-term memory. The bridge persists one prose block per category
  * keyed by group JID; these helpers read it (to inject into the system prompt)
- * and write it (via the `save-memory` tool). Network helpers swallow errors and
- * fall back to empty so a bridge outage degrades the agent gracefully instead
- * of breaking a turn.
+ * and write it (via the `save-memory` tool). A failed read comes
+ * back as `null`, not as empty memory: saves replace a whole category, so an
+ * outage must never look like "nothing stored yet".
  */
 
-/** Fetch the group's stored memory. Returns `{}` on any error or no bridge. */
+/**
+ * Fetch the group's stored memory: `{}` when there is none (or no bridge is
+ * configured), `null` when the bridge couldn't be read. Never throws.
+ */
 export const fetchGroupMemory = async (
   groupJid: string
-): Promise<Record<string, string>> => {
+): Promise<Record<string, string> | null> => {
   if (!bridgeConfigured() || !groupJid) {
     return {};
   }
@@ -22,7 +25,7 @@ export const fetchGroupMemory = async (
     );
     return data.memory ?? {};
   } catch {
-    return {};
+    return null;
   }
 };
 

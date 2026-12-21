@@ -1,6 +1,12 @@
 // oxlint-disable no-import-node-test, prefer-importing-vitest-globals -- run via node's built-in test runner (tsx --test), not vitest
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -153,4 +159,20 @@ test("extractUrls strips trailing punctuation", () => {
     "https://a.com",
     "https://b.io/x",
   ]);
+});
+
+test("an unreadable memory file is an error, not empty memory", async () => {
+  await withStore(async (store, dir) => {
+    assert.deepEqual(await store.readMemory("g@g.us"), {});
+    await store.writeMemory("g@g.us", "lore", "kept", "A", "test");
+    const file = path.join(dir, "memory", "g_g_us.json");
+    const damaged = readFileSync(file, "utf-8").slice(0, -3);
+    writeFileSync(file, damaged);
+    await assert.rejects(store.readMemory("g@g.us"));
+    // The next save must not replace what is left of the file.
+    await assert.rejects(
+      store.writeMemory("g@g.us", "members", "new", "A", "test")
+    );
+    assert.equal(readFileSync(file, "utf-8"), damaged);
+  });
 });
