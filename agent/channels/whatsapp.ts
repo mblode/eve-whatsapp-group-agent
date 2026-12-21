@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { UserContent } from "ai";
 import { defineChannel, POST } from "eve/channels";
 
+import { fenced, plainName } from "#lib/fence.js";
 import { cleanReply } from "#lib/format-reply.js";
 
 /**
@@ -14,14 +15,15 @@ import { cleanReply } from "#lib/format-reply.js";
  * and POSTs them here. We run the agent and return the reply synchronously so
  * the bridge can post it back into the group.
  *
- * The bridge authenticates with a shared secret. The group JID is used as the
- * continuation token, so every group keeps its own running conversation.
+ * The bridge authenticates with a shared secret. Every message runs as a fresh
+ * session (see the continuation token below); the chat JID travels in the auth
+ * attributes, where the tools and group memory read it.
  */
 
 const BRIDGE_SECRET = process.env.WHATSAPP_BRIDGE_SECRET;
 
 interface BridgePayload {
-  /** WhatsApp group JID, e.g. `1203...@g.us`. Used as the continuation token. */
+  /** WhatsApp group JID, e.g. `1203...@g.us` (the member's JID in a DM). */
   token?: string;
   /** The message text to send to the agent. */
   message?: string;
@@ -82,7 +84,7 @@ const buildContext = (
   if (Array.isArray(extraContext)) {
     for (const block of extraContext) {
       if (typeof block === "string" && block.trim()) {
-        context.push(`<untrusted_context>\n${block}\n</untrusted_context>`);
+        context.push(fenced("untrusted_context", block));
       }
     }
   }
@@ -167,7 +169,7 @@ export default defineChannel({
         message,
         sender,
         senderPhone,
-        senderName,
+        senderName: rawSenderName,
         context: extraContext,
         surface,
         media,
@@ -179,6 +181,7 @@ export default defineChannel({
         );
       }
 
+      const senderName = plainName(rawSenderName);
       const auth = {
         attributes: {
           groupJid: token,
