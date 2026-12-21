@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { UserContent } from "ai";
 import { defineChannel, POST } from "eve/channels";
 
-import { fenced, plainName } from "#lib/fence.js";
+import { fenced, neutraliseTags, plainName } from "#lib/fence.js";
 import { cleanReply } from "#lib/format-reply.js";
 
 /**
@@ -212,7 +212,7 @@ export default defineChannel({
       // auth attributes, so those tools and memory still resolve.
       const continuationToken = `${token}#${randomUUID()}`;
 
-      const userMessage = buildUserMessage(message, media);
+      const userMessage = buildUserMessage(neutraliseTags(message), media);
       const session = await send(
         { context, message: userMessage },
         { auth, continuationToken }
