@@ -69,11 +69,84 @@ test("extractDocumentText returns null when the office body is empty/missing", (
   assert.equal(extractDocumentText(docx, null, "empty.docx"), null);
 });
 
+test("an office zip is capped on its total inflated size", () => {
+  // Three slides of 12MB each: every one passes alone, together they are 36MB.
+  const slide = strToU8(`<a:p>slide</a:p>${" ".repeat(12 * 1024 * 1024)}`);
+  const pptx = zipSync({
+    // Not a body entry, so it is skipped and spends none of the cap.
+    "ppt/media/image1.png": new Uint8Array(20 * 1024 * 1024),
+    "ppt/slides/slide1.xml": slide,
+    "ppt/slides/slide2.xml": slide,
+    "ppt/slides/slide3.xml": slide,
+  });
+  assert.equal(extractDocumentText(pptx, null, "big.pptx"), "slide\n\nslide");
+});
+
+/**
+ * One slide of `bytes`, listed `copies` times over the same data, each claiming
+ * to inflate to `claimed` bytes.
+ */
+const lyingPptx = (
+  bytes: number,
+  { claimed, copies, level }: { claimed: number; copies: number; level: 0 | 6 }
+): Buffer => {
+  const zip = Buffer.from(
+    zipSync(
+      {
+        "ppt/slides/slide1.xml": strToU8(
+          `<a:p>slide</a:p>${" ".repeat(bytes)}`
+        ),
+      },
+      { level }
+    )
+  );
+  const end = zip.length - 22;
+  const at = zip.readUInt32LE(end + 16);
+  const records = Array.from({ length: copies }, (_, i) => {
+    const record = Buffer.from(zip.subarray(at, end));
+    record.writeUInt32LE(claimed, 24);
+    record.write(String(i + 1), 46 + "ppt/slides/slide".length);
+    return record;
+  });
+  const tail = Buffer.from(zip.subarray(end));
+  tail.writeUInt16LE(copies, 8);
+  tail.writeUInt16LE(copies, 10);
+  return Buffer.concat([zip.subarray(0, at), ...records, tail]);
+};
+
+test("the zip cap counts real bytes, not the sizes a zip claims", () => {
+  const MB = 1024 * 1024;
+  const packed = lyingPptx(40 * MB, { claimed: 20, copies: 1, level: 6 });
+  assert.equal(extractDocumentText(packed, null, "a.pptx"), null);
+  const shared = lyingPptx(12 * MB, { claimed: 0, copies: 9, level: 0 });
+  assert.equal(extractDocumentText(shared, null, "a.pptx"), "slide\n\nslide");
+  // A wrong but harmless claim costs nobody their text.
+  const small = lyingPptx(10, { claimed: 7, copies: 1, level: 6 });
+  assert.equal(extractDocumentText(small, null, "a.pptx"), "slide");
+});
+
+test("a damaged or misnamed office file reads as nothing", () => {
+  assert.equal(extractDocumentText(strToU8("not a zip"), null, "a.docx"), null);
+  const zip = zipSync({ "word/document.xml": strToU8("<w:p>hi</w:p>") });
+  for (let cut = 1; cut < zip.length; cut += 7) {
+    assert.equal(extractDocumentText(zip.slice(cut), null, "a.docx"), null);
+  }
+});
+
 test("xmlToText turns paragraph breaks into newlines and decodes entities", () => {
   assert.equal(
     xmlToText("<w:p><w:t>a &amp; b</w:t></w:p><w:p><w:t>c</w:t></w:p>"),
     "a & b\nc"
   );
+});
+
+test("document scans stay fast on long repetitive input", () => {
+  const started = performance.now();
+  assert.equal(xmlToText(`a${" ".repeat(200_000)}b`).length, 200_002);
+  xmlToText("<".repeat(200_000));
+  pdfPageCount(strToU8("/Linearized ".repeat(20_000)));
+  // Quadratic scanning takes many seconds here; linear, milliseconds.
+  assert.ok(performance.now() - started < 1000);
 });
 
 test("pdfPageCount tallies /Type /Page in a flat (non-object-stream) PDF", () => {

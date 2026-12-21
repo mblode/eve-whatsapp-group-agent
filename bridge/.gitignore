@@ -1,4 +1,5 @@
 node_modules
 auth
+auth.logged-out-*
 *.log
 .env

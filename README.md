@@ -17,7 +17,7 @@ npm install
 (cd bridge && npm install)
 ```
 
-The agent needs Node 24 and the bridge needs Node 20 or later.
+Both packages need Node 24.
 
 ## Quickstart
 
@@ -39,7 +39,7 @@ The full walkthrough, from burner number to Vercel and Railway deploys, is in [d
 
 ## What you get
 
-- **A group member, not a help desk:** it replies only when @mentioned or quote-replied, in clean WhatsApp plain text.
+- **A group member, not a help desk:** it replies only when @mentioned (or in a DM from a member), in clean WhatsApp plain text.
 - **Web research:** live `web_search` and `web_fetch`, a Firecrawl-backed `read-url` for JS-heavy pages and PDFs, and `get-youtube-transcript` for video summaries.
 - **Group grounding:** `search-chat` runs BM25 over the chat history, alongside recaps, shared resources, reaction and message-count analytics, and `who-is` over a member roster.
 - **Per-group memory:** durable prose facts stored on the bridge, admin-gated, with an on-demand health audit and reactive self-healing rather than crons.

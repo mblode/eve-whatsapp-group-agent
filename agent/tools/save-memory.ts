@@ -8,6 +8,7 @@ import {
   parseAdminJids,
   saveGroupMemoryRemote,
 } from "#lib/memory-internal.js";
+import { memoryWasRead } from "#lib/memory-state.js";
 import {
   groupJidFromAuth,
   senderJidFromAuth,
@@ -26,7 +27,7 @@ import {
 
 export default defineTool({
   description:
-    "Record durable GROUP memory so it persists across conversations. Save only standing facts about the group, not ephemeral chat: roster changes, group decisions, new lore, recurring topics. Categories: group_facts, members, lore, recurring_topics, decisions. Each category holds ONE prose block and save-memory REPLACES it, so send the FULL updated text for that category, not just the delta. Make ONE save-memory call per turn with all changed categories batched into `updates`. Only group admins can save, and only from inside the group, not a DM (the tool enforces both). The result reports a per-category `confirmed` flag (read back from storage); only tell the user a change was recorded when `confirmed` is true. Never claim to remember something that isn't in the injected group-memory block.",
+    "Record durable GROUP memory so it persists across conversations. Save only standing facts about the group, not ephemeral chat: roster changes, group decisions, new lore, recurring topics. Categories: group_facts, members, lore, recurring_topics, decisions. Each category holds ONE prose block and save-memory REPLACES it, so send the FULL updated text for that category, not just the delta. Make ONE save-memory call per turn with all changed categories batched into `updates`. Only group admins can save, and only from inside the group, not a DM (the tool enforces both). `saved` is true only when every category was written; `results` has each one's `saved` and `confirmed` (read back from storage); only tell the user a change was recorded when `confirmed` is true. Never claim to remember something that isn't in the injected group-memory block.",
   async execute(input, ctx) {
     const gate = canSaveMemory(
       groupJidFromAuth(ctx.session.auth),
@@ -38,45 +39,48 @@ export default defineTool({
       return { reason: gate.reason, saved: false };
     }
 
-    const by = senderJidFromAuth(ctx.session.auth) ?? "unknown";
-    try {
-      const saveResults = await Promise.all(
-        input.updates.map((update) =>
-          saveGroupMemoryRemote({
-            by,
-            category: update.category,
-            content: update.content,
-            groupJid: gate.groupJid,
-            reason: input.reason,
-          }).then(({ saved }) => [update.category, saved] as const)
-        )
-      );
-      const written = new Map<string, boolean>(saveResults);
-
-      // Read-after-write: re-fetch and confirm the bridge actually stored what
-      // we sent, so a silent write failure surfaces instead of being assumed.
-      // One extra GET regardless of how many categories changed; if it fails we
-      // report confirmed:false rather than throwing.
-      let stored: Record<string, string> = {};
-      try {
-        stored = await fetchGroupMemory(gate.groupJid);
-      } catch {
-        // leave empty → every category reports confirmed:false
-      }
-      const results = input.updates.map((u) => ({
-        category: u.category,
-        confirmed: (stored[u.category] ?? "").trim() === u.content.trim(),
-        saved: written.get(u.category) ?? false,
-      }));
-      return { results, saved: true };
-    } catch (error) {
-      // Match the read tools: degrade instead of throwing out of the turn.
+    if (!memoryWasRead.get()) {
       return {
-        error: String(error),
-        reason: "memory backend unavailable",
+        reason:
+          "stored memory couldn't be read for this message, so saving could overwrite facts you can't see; ask them to try again shortly",
         saved: false,
       };
     }
+
+    const by = senderJidFromAuth(ctx.session.auth) ?? "unknown";
+    // Settled, not all: one failed write must not hide the ones that landed.
+    const writes = await Promise.allSettled(
+      input.updates.map((update) =>
+        saveGroupMemoryRemote({
+          by,
+          category: update.category,
+          content: update.content,
+          groupJid: gate.groupJid,
+          reason: input.reason,
+        })
+      )
+    );
+
+    // Read-after-write: re-fetch and confirm the bridge actually stored what we
+    // sent, so a silent write failure surfaces instead of being assumed. One
+    // extra GET regardless of how many categories changed; if it fails, every
+    // category reports confirmed:false.
+    const stored = await fetchGroupMemory(gate.groupJid);
+    const results = input.updates.map((u, i) => {
+      const write = writes[i];
+      return {
+        category: u.category,
+        confirmed: stored?.[u.category]?.trim() === u.content.trim(),
+        saved: write.status === "fulfilled" && write.value.saved,
+        ...(write.status === "rejected" ? { error: String(write.reason) } : {}),
+      };
+    });
+    const saved = results.every((r) => r.saved);
+    return {
+      ...(saved ? {} : { reason: "not every category was saved" }),
+      results,
+      saved,
+    };
   },
   inputSchema: z.object({
     reason: z

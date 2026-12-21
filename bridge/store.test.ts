@@ -1,6 +1,12 @@
 // oxlint-disable no-import-node-test, prefer-importing-vitest-globals -- run via node's built-in test runner (tsx --test), not vitest
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -29,6 +35,50 @@ test("records and reads back messages (recent + all)", async () => {
     const all = await store.allMessages("g@g.us");
     assert.equal(all.length, 2);
   });
+});
+
+test("reads are in time order, so a backfill can't pass for recent chat", async () => {
+  await withStore(async (store) => {
+    await store.recordMessage("g@g.us", { s: "A", t: 100, x: "live 1" });
+    await store.recordMessage("g@g.us", { s: "A", t: 101, x: "live 2" });
+    // Same second as the row before it: arrival order has to hold.
+    await store.recordMessage("g@g.us", { s: "B", t: 101, x: "live 3" });
+    await store.recordMessage("g@g.us", { s: "A", t: 5, x: "backfilled" });
+
+    const recent = await store.recentMessages("g@g.us", 2);
+    assert.deepEqual(
+      recent.map((m) => m.x),
+      ["live 2", "live 3"]
+    );
+    const all = await store.allMessages("g@g.us");
+    assert.deepEqual(
+      all.map((m) => m.x),
+      ["backfilled", "live 1", "live 2", "live 3"]
+    );
+  });
+});
+
+test("trimming drops backfilled rows before live ones", async () => {
+  await withStore(
+    async (store, dir) => {
+      mkdirSync(path.join(dir, "messages"), { recursive: true });
+      const rows = [100, 101, 5, 6].map((t) =>
+        JSON.stringify({ s: "A", t, x: `m${t}` })
+      );
+      writeFileSync(
+        path.join(dir, "messages", "g_g_us.jsonl"),
+        `${rows.join("\n")}\n`
+      );
+      // The first append of a process trims.
+      await store.recordMessage("g@g.us", { s: "A", t: 102, x: "m102" });
+      const all = await store.allMessages("g@g.us");
+      assert.deepEqual(
+        all.map((m) => m.x),
+        ["m100", "m101", "m102"]
+      );
+    },
+    { messagesCap: 3 }
+  );
 });
 
 test("records and reads back reactions, preserving the reactor name", async () => {
@@ -109,4 +159,35 @@ test("extractUrls strips trailing punctuation", () => {
     "https://a.com",
     "https://b.io/x",
   ]);
+});
+
+test("an unreadable memory file is an error, not empty memory", async () => {
+  await withStore(async (store, dir) => {
+    assert.deepEqual(await store.readMemory("g@g.us"), {});
+    await store.writeMemory("g@g.us", "lore", "kept", "A", "test");
+    const memoryDir = path.join(dir, "memory");
+    const saved = readFileSync(path.join(memoryDir, "g_g_us.json"), "utf-8");
+    const refusesToTouch = async (damaged: string, i: number) => {
+      const jid = `damaged${i}@g.us`;
+      const file = path.join(memoryDir, `damaged${i}_g_us.json`);
+      writeFileSync(file, damaged);
+      await assert.rejects(store.readMemory(jid), damaged);
+      // The next save must not replace what is left of the file.
+      await assert.rejects(
+        store.writeMemory(jid, "members", "new", "A", "test"),
+        damaged
+      );
+      assert.equal(readFileSync(file, "utf-8"), damaged);
+    };
+    await Promise.all(
+      [
+        saved.slice(0, -3),
+        "",
+        "null",
+        '"kept"',
+        '["kept"]',
+        '{"memory":{"lore":"kept"}}',
+      ].map(refusesToTouch)
+    );
+  });
 });

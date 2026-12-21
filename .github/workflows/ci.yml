@@ -1,0 +1,64 @@
+name: CI
+
+# The root and bridge/ are separate npm packages with their own lockfiles, so
+# each gets its own job: one failure doesn't hide the other. The model-graded
+# evals (`npm run test:evals`) and the smoke test need credentials and stay out.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# One run per ref; a newer push supersedes an in-flight one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    name: Agent (typecheck, tests, lint, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run typecheck
+
+      - run: npm test
+
+      # Lint and formatting for both packages, the same rules lefthook applies.
+      - run: npm run check
+
+      # Only the build loads agent/ the way eve does on deploy, so a tool or
+      # channel eve rejects fails here. Needs no secrets.
+      - run: npm run build
+
+  bridge:
+    name: Bridge (typecheck, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+
+      - run: npm ci
+
+      - run: npm run typecheck
+
+      - run: npm test

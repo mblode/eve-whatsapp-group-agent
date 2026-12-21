@@ -6,7 +6,7 @@ import type { ChatMessage } from "#lib/chat-archive.js";
  * (anything since the embedded archive's cutoff), normalise them to the archive
  * `{t,s,x}` shape, and merge them onto the static archive — deduped.
  *
- * The embedded archive is frozen at the last `scripts/reingest-archive.mjs` run,
+ * The embedded archive is frozen at the last `scripts/reingest-archive.ts` run,
  * so search and stats miss anything said since. These helpers let `search-chat`
  * and `get-group-stats` cover the recent tail too. The normalisation + dedup key
  * are deliberately identical to the offline reingest script, so a live row that
@@ -20,6 +20,8 @@ export interface BridgeMessage {
   s: string;
   n: string | null;
   x: string;
+  /** "assistant" on the bot's own replies. */
+  role?: "user" | "assistant";
 }
 
 /** Convert a unix-seconds timestamp to the archive's `D/M/YYYY` (un-padded). */
@@ -36,7 +38,7 @@ export const toArchiveRecord = (m: BridgeMessage): ChatMessage => ({
   x: typeof m.x === "string" ? m.x : "",
 });
 
-/** Stable dedup key (date + sender + text); matches reingest-archive.mjs. */
+/** Stable dedup key (date + sender + text); matches reingest-archive.ts. */
 export const recordKey = (r: ChatMessage): string => `${r.t} ${r.s} ${r.x}`;
 
 /**

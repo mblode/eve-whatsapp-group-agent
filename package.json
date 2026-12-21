@@ -20,10 +20,9 @@
     "prepare": "lefthook install || true"
   },
   "dependencies": {
-    "@vercel/connect": "^0.4.2",
     "ai": "7.0.32",
     "eve": "^0.26.1",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "26.x",
@@ -32,7 +31,7 @@
     "oxfmt": "^0.59.0",
     "oxlint": "^1.74.0",
     "typescript": "7.0.2",
-    "ultracite": "7.9.4",
+    "ultracite": "7.10.3",
     "vitest": "^5.0.2"
   },
   "overrides": {

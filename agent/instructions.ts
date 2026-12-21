@@ -9,6 +9,7 @@ import {
   isAdmin,
   parseAdminJids,
 } from "#lib/memory-internal.js";
+import { memoryWasRead } from "#lib/memory-state.js";
 import {
   groupJidFromAuth,
   senderJidFromAuth,
@@ -55,6 +56,13 @@ const memoryAdvisory = (
   ].join("\n");
 };
 
+/** Shown instead of the memory block when the bridge couldn't be read. */
+const MEMORY_UNAVAILABLE = [
+  "# Group memory unavailable",
+  "",
+  "Stored group memory couldn't be loaded for this message. It may well hold content, so don't say it's empty. Don't call `save-memory` this turn: a save replaces the whole category, and you can't see what's there. If someone asks for a save, say memory isn't reachable right now and to try again shortly.",
+].join("\n");
+
 export default defineDynamic({
   events: {
     "session.started": async (_event, ctx) => {
@@ -66,6 +74,7 @@ export default defineDynamic({
       }
 
       const memory = await fetchGroupMemory(jid);
+      memoryWasRead.update(() => memory !== null);
       const admins = parseAdminJids(process.env.MEMORY_ADMIN_JIDS);
       // Either identity may match: the principal is often an opaque @lid, so
       // the phone (from senderPn) is what lines up with phone-based admin JIDs.
@@ -74,6 +83,10 @@ export default defineDynamic({
         isAdmin(senderPhoneFromAuth(ctx.session.auth), admins);
 
       const sections = [BASE_INSTRUCTIONS, EASTER_EGGS].filter(Boolean);
+      if (!memory) {
+        sections.push(MEMORY_UNAVAILABLE);
+        return defineInstructions({ markdown: sections.join("\n\n---\n\n") });
+      }
       const block = buildGroupMemoryPrompt(memory);
       if (block) {
         sections.push(block);

@@ -23,7 +23,7 @@ Why two pieces? The official WhatsApp Business API doesn't support group chats. 
 - A [Vercel](https://vercel.com) account with **AI Gateway** enabled. This is what lets the agent call Claude: eve routes models like `anthropic/claude-sonnet-5` through it.
 - A [Railway](https://railway.app) account (the free trial is plenty).
 - A burner phone number that can receive WhatsApp (step 0).
-- Node 24 for the agent, Node ≥ 20 for the bridge.
+- Node 24.
 
 ## Step 0: Get a burner number
 
@@ -185,7 +185,7 @@ Prefer a code to a QR? Set `PAIRING_NUMBER=15551234567` (international, no `+`) 
    - `EVE_URL=https://your-agent.vercel.app`
    - `WHATSAPP_BRIDGE_SECRET=` the **same value as on Vercel**. It guards both message forwarding and the bridge's HTTP API.
    - `AUTH_DIR=/data/auth` so the login lives on the volume.
-   - `TRIGGER_MODE=mention` to reply only when @mentioned or quote-replied. Other modes: `prefix` (replies to `!bot …`) and `all` (test groups only).
+   - `TRIGGER_MODE=mention` to reply only when @mentioned. Other modes: `prefix` (replies to `!bot …`) and `all` (test groups only).
    - `BOT_NAME=Robin`, the name attributed to the bot's own messages.
    - Optional: `VISION_ENABLED=true` to let it see shared images, `PAIRING_NUMBER=`, `ALLOWED_GROUPS=`.
 4. **Deploy**, open the deploy **logs**, and scan the QR (or read the pairing code) just like step 2. The volume keeps you logged in afterward.

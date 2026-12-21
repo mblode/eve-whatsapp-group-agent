@@ -25,6 +25,26 @@ export const phoneNumberJid = (
   ) ?? null;
 
 /**
+ * Lift a disappearing message out of its `ephemeralMessage` envelope, so a chat
+ * with that timer on reads like any other. View-once content is left wrapped on
+ * purpose, which keeps it unread and unstored: Baileys' own
+ * `normalizeMessageContent` would open that too.
+ */
+export const unwrapEphemeral = (
+  message: proto.IMessage | null | undefined
+): proto.IMessage | null | undefined => {
+  const inner = message?.ephemeralMessage?.message;
+  if (!inner) {
+    return message;
+  }
+  const viewOnce =
+    inner.imageMessage?.viewOnce ||
+    inner.videoMessage?.viewOnce ||
+    inner.audioMessage?.viewOnce;
+  return viewOnce ? message : inner;
+};
+
+/**
  * The document on a message, unwrapping WhatsApp's `documentWithCaptionMessage`
  * envelope (used for captioned docs). Returns null when there's no document.
  */

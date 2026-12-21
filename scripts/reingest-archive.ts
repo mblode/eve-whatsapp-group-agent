@@ -19,14 +19,14 @@
  * Flags / env:
  *   --group <jid>   group JID to fetch (or env REFRESH_GROUP_JID).
  *   --n <count>     how many recent messages to fetch (default 500). The bridge
- *                   returns only the most recent N (capped at 500) with no
+ *                   returns only the most recent N (capped at 2000) with no
  *                   offset, so this is a single capped fetch of the tail; for
  *                   the full stored history use --export instead.
  *   --merge         merge the fetched tail onto the EXISTING archive (dedup by
  *                   date+sender+text) instead of replacing it. Use this to keep
  *                   the deep history while topping up the recent end. Without it
  *                   the file is replaced with only what the bridge returned.
- *   --export        pull the bridge's FULL stored history via /export (no 500
+ *   --export        pull the bridge's FULL stored history via /export (no
  *                   cap) instead of the recent tail. This REPLACES deep history
  *                   unless combined with --merge — a bare --export rewrites the
  *                   whole archive with only what /export returns, so always pair
@@ -73,8 +73,8 @@ interface Args {
 }
 
 const DEFAULT_OUT = "agent/lib/data/chat-data.ts";
-// mirrors clampN(..., 1, 500) in bridge/server.js
-const BRIDGE_PER_REQUEST_CAP = 500;
+// mirrors clampN(..., 1, 2000) for /messages in bridge/server.ts
+const BRIDGE_PER_REQUEST_CAP = 2000;
 const EXPORT_REPLACE_WARNING =
   "WARNING: --export without --merge REPLACES the whole archive (deep history included) with only what /export returns. Pass --merge to keep the baked deep history; proceed only if a full replacement is what you intend.";
 
@@ -91,9 +91,9 @@ Usage:
 
 Options:
   --group <jid>   group JID (or env REFRESH_GROUP_JID)
-  --n <count>     recent messages to fetch (default 500, capped at 500)
+  --n <count>     recent messages to fetch (default 500, capped at ${BRIDGE_PER_REQUEST_CAP})
   --merge         merge onto the existing archive (dedup) instead of replacing
-  --export        pull the bridge's FULL stored history via /export (no 500 cap).
+  --export        pull the bridge's FULL stored history via /export (no cap).
                   REPLACES deep history unless paired with --merge — use
                   --export --merge after a history backfill.
   --out <path>    output file (default ${DEFAULT_OUT})
@@ -142,7 +142,7 @@ const parseArgs = (argv: string[]): Args => {
   return args;
 };
 
-/** Fetch the most recent `n` messages from the bridge (capped at 500). */
+/** Fetch the most recent `n` messages from the bridge, up to its cap. */
 const fetchMessages = async (
   base: string,
   secret: string,

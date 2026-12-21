@@ -10,8 +10,8 @@
  *
  * ── TEMPLATE ──────────────────────────────────────────────────────────────
  * Replace the two example entries below with your real members. The `phone`
- * (E.164, e.g. "+15551234567") is the unique id and, in DM/whitelist trigger
- * modes, the allowlist key. Everything except `phone`, `name` and `tags` is
+ * (E.164, e.g. "+15551234567") is the unique id and the DM allowlist key: the
+ * bridge only answers DMs from numbers listed here. Everything except `phone`, `name` and `tags` is
  * optional. Never commit real phone numbers to a public repo you don't control.
  * ───────────────────────────────────────────────────────────────────────────
  */

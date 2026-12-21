@@ -11,7 +11,9 @@ import path from "node:path";
  * Tiny append-only message/resource buffer backed by the Railway volume.
  *
  * One JSONL file per group/DM under <dataDir>/messages and <dataDir>/resources.
- * Files are trimmed to the last `cap` lines so the volume can't grow forever.
+ * Files are trimmed to the newest `cap` rows so the volume can't grow forever.
+ * "Newest" is by the row's own time, not its place in the file: a backfill
+ * appends old messages after recent ones.
  * Messages and reactions get their own (larger) caps so a history backfill isn't
  * trimmed away. No database — the bridge is the only writer and reader.
  *
@@ -109,6 +111,12 @@ const ensure = async (dir: string): Promise<void> => {
   await mkdir(dir, { recursive: true });
 };
 
+const isMemory = (value: unknown): value is Memory =>
+  typeof value === "object" &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.values(value).every((content) => typeof content === "string");
+
 const parseLines = <T>(raw: string): T[] =>
   raw
     .split("\n")
@@ -121,6 +129,14 @@ const parseLines = <T>(raw: string): T[] =>
       }
     })
     .filter(Boolean) as T[];
+
+/** Oldest first by row time; rows sharing a second keep their file order. */
+const byTime = <T>(rows: T[]): T[] =>
+  rows.toSorted(
+    (a, b) =>
+      (Number((a as { t?: number }).t) || 0) -
+      (Number((b as { t?: number }).t) || 0)
+  );
 
 // Serialize every mutation to a given file path. Without this, a concurrent
 // appendFile + trimFile (read whole file, slice, rename) can drop a line that
@@ -171,11 +187,40 @@ const trimFileUnlocked = async (
       // Write to a temp file then rename so a crash mid-write can't corrupt
       // the buffer (rename is atomic on the same filesystem).
       const tmp = `${file}.tmp`;
-      await writeFile(tmp, `${lines.slice(-lineCap).join("\n")}\n`);
+      const kept = byTime(parseLines(contents)).slice(-lineCap);
+      await writeFile(
+        tmp,
+        kept.map((row) => `${JSON.stringify(row)}\n`).join("")
+      );
       await rename(tmp, file);
     }
   } catch {
     // file may not exist yet; ignore
+  }
+};
+
+const readLast = async <T>(
+  dir: string,
+  jid: string,
+  n: number
+): Promise<T[]> => {
+  const file = path.join(dir, `${safe(jid)}.jsonl`);
+  try {
+    const contents = await readFile(file, "utf-8");
+    return byTime(parseLines<T>(contents)).slice(-n);
+  } catch {
+    return [];
+  }
+};
+
+/** Read the whole JSONL file for a jid (used by /export for reingest). */
+const readAll = async <T>(dir: string, jid: string): Promise<T[]> => {
+  const file = path.join(dir, `${safe(jid)}.jsonl`);
+  try {
+    const contents = await readFile(file, "utf-8");
+    return byTime(parseLines<T>(contents));
+  } catch {
+    return [];
   }
 };
 
@@ -196,11 +241,12 @@ export const createStore = (
     obj: unknown,
     lineCap = cap
   ): Promise<void> => {
-    await ensure(dir);
     const file = path.join(dir, `${safe(jid)}.jsonl`);
     // Append and any follow-up trim must run as one locked unit so a concurrent
     // writer can't slip a trim between them and drop this just-appended line.
+    // mkdir is inside the lock too: awaiting it first would let two writers swap.
     await withFileLock(file, async () => {
+      await ensure(dir);
       await appendFile(file, `${JSON.stringify(obj)}\n`);
       // Trim every 200 appends, and once on the first append per file each process
       // start (the counter resets on restart, so this bounds growth across redeploys).
@@ -215,31 +261,6 @@ export const createStore = (
     });
   };
 
-  const readLast = async <T>(
-    dir: string,
-    jid: string,
-    n: number
-  ): Promise<T[]> => {
-    const file = path.join(dir, `${safe(jid)}.jsonl`);
-    try {
-      const contents = await readFile(file, "utf-8");
-      return parseLines<T>(contents).slice(-n);
-    } catch {
-      return [];
-    }
-  };
-
-  /** Read the whole JSONL file for a jid (used by /export for reingest). */
-  const readAll = async <T>(dir: string, jid: string): Promise<T[]> => {
-    const file = path.join(dir, `${safe(jid)}.jsonl`);
-    try {
-      const contents = await readFile(file, "utf-8");
-      return parseLines<T>(contents);
-    } catch {
-      return [];
-    }
-  };
-
   /**
    * Per-group memory: one JSON file of `{ category: content }` per group, plus
    * an append-only history log of every write for auditing.
@@ -247,10 +268,18 @@ export const createStore = (
   const readMemory = async (jid: string): Promise<Memory> => {
     const file = path.join(memoryDir, `${safe(jid)}.json`);
     try {
-      const obj = JSON.parse(await readFile(file, "utf-8")) as unknown;
-      return obj && typeof obj === "object" ? (obj as Memory) : {};
-    } catch {
-      return {};
+      const stored = JSON.parse(await readFile(file, "utf-8")) as unknown;
+      if (!isMemory(stored)) {
+        throw new Error(`${file} does not hold a map of category to text`);
+      }
+      return stored;
+    } catch (error) {
+      // Only a missing file means "nothing stored". Reporting an unreadable one
+      // as empty would let the next save overwrite every other category.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return {};
+      }
+      throw error;
     }
   };
 

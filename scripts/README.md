@@ -16,9 +16,9 @@ BRIDGE_URL=https://your-bridge WHATSAPP_BRIDGE_SECRET=… \
 | flag / env | meaning |
 | --- | --- |
 | `--group <jid>` (or `REFRESH_GROUP_JID`) | group JID to fetch |
-| `--n <count>` | recent messages to pull, default 500 (the bridge caps a request at 500 and returns the most recent N, no paging). |
+| `--n <count>` | recent messages to pull, default 500 (the bridge caps a request at 2000 and returns the most recent N, no paging). |
 | `--merge` | merge the tail onto the existing archive (dedup by date+sender+text). Without it the file is **replaced**. |
-| `--export` | pull the bridge's **full** stored history via `/export` (no 500 cap). Pair with `--merge` to avoid overwriting. |
+| `--export` | pull the bridge's **full** stored history via `/export` (no cap). Pair with `--merge` to avoid overwriting. |
 | `--out <path>` | output path, default `agent/lib/data/chat-data.ts` |
 | `--dry-run` | report counts but don't write |
 
