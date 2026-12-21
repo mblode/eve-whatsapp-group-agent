@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import { downloadCapped } from "./media-download.js";
 
@@ -39,4 +40,16 @@ test("downloadCapped gives up on a download that stalls", async () => {
     /media download timed out/u
   );
   assert.ok(stalled.destroyed);
+});
+
+test("downloadCapped closes a download that only opens after the deadline", async () => {
+  const late = new Readable({ read() {} });
+  const opened = Promise.withResolvers<Readable>();
+  await assert.rejects(
+    downloadCapped(() => opened.promise, { maxBytes: 10, timeoutMs: 20 }),
+    /media download timed out/u
+  );
+  opened.resolve(late);
+  await setImmediate();
+  assert.ok(late.destroyed);
 });
