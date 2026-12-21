@@ -31,6 +31,50 @@ test("records and reads back messages (recent + all)", async () => {
   });
 });
 
+test("reads are in time order, so a backfill can't pass for recent chat", async () => {
+  await withStore(async (store) => {
+    await store.recordMessage("g@g.us", { s: "A", t: 100, x: "live 1" });
+    await store.recordMessage("g@g.us", { s: "A", t: 101, x: "live 2" });
+    // Same second as the row before it: arrival order has to hold.
+    await store.recordMessage("g@g.us", { s: "B", t: 101, x: "live 3" });
+    await store.recordMessage("g@g.us", { s: "A", t: 5, x: "backfilled" });
+
+    const recent = await store.recentMessages("g@g.us", 2);
+    assert.deepEqual(
+      recent.map((m) => m.x),
+      ["live 2", "live 3"]
+    );
+    const all = await store.allMessages("g@g.us");
+    assert.deepEqual(
+      all.map((m) => m.x),
+      ["backfilled", "live 1", "live 2", "live 3"]
+    );
+  });
+});
+
+test("trimming drops backfilled rows before live ones", async () => {
+  await withStore(
+    async (store, dir) => {
+      mkdirSync(path.join(dir, "messages"), { recursive: true });
+      const rows = [100, 101, 5, 6].map((t) =>
+        JSON.stringify({ s: "A", t, x: `m${t}` })
+      );
+      writeFileSync(
+        path.join(dir, "messages", "g_g_us.jsonl"),
+        `${rows.join("\n")}\n`
+      );
+      // The first append of a process trims.
+      await store.recordMessage("g@g.us", { s: "A", t: 102, x: "m102" });
+      const all = await store.allMessages("g@g.us");
+      assert.deepEqual(
+        all.map((m) => m.x),
+        ["m100", "m101", "m102"]
+      );
+    },
+    { messagesCap: 3 }
+  );
+});
+
 test("records and reads back reactions, preserving the reactor name", async () => {
   await withStore(async (store) => {
     await store.recordReaction("g@g.us", {
