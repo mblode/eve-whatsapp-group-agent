@@ -1,0 +1,145 @@
+// oxlint-disable no-import-node-test, prefer-importing-vitest-globals -- run via node's built-in test runner (tsx --test), not vitest
+import assert from "node:assert/strict";
+import { after, before, beforeEach, test } from "node:test";
+
+import type { WAMessage } from "@whiskeysockets/baileys";
+
+import { BOT, groupMessage, startBridge, waitFor } from "./e2e-harness.js";
+
+/** What the bridge does with the messages WhatsApp really delivers. */
+
+let t: Awaited<ReturnType<typeof startBridge>>;
+
+const contextOf = (ask: { context?: string[] } | undefined): string =>
+  (ask?.context ?? []).join("\n");
+
+/** An edit of `original`, as Baileys upserts it: a new id, pointing at the old. */
+const editOf = (original: WAMessage, text: string): WAMessage => {
+  const edit = groupMessage(text);
+  return {
+    ...edit,
+    message: {
+      protocolMessage: { editedMessage: edit.message, key: original.key },
+    },
+  };
+};
+
+before(async () => {
+  t = await startBridge();
+});
+
+beforeEach(() => {
+  t.asks.length = 0;
+  t.eve.reply = () => "Pizza at 7.";
+});
+
+after(() => t.stop());
+
+test("a mention is answered and both sides are recorded", async () => {
+  await t.receive(groupMessage(`@${BOT} what's for dinner`));
+  assert.equal(t.asks.length, 1);
+  assert.equal(t.asks[0].message, "what's for dinner");
+  assert.equal(t.sentTexts().at(-1), "Pizza at 7.");
+  const rows = await t.messages();
+  assert.ok(rows.includes(`@${BOT} what's for dinner`));
+  assert.ok(rows.includes("Pizza at 7."));
+});
+
+test("messages missed while offline are recorded once and never answered", async () => {
+  const sent = t.sentTexts().length;
+  const missed = groupMessage(`@${BOT} asked while you were down`);
+  const selfChat = `${BOT}@s.whatsapp.net`;
+  const own = groupMessage("the bot's own send, echoed");
+  own.key = { fromMe: true, id: "own-send", remoteJid: selfChat };
+  await t.receive(missed, "append");
+  await t.receive(missed, "append");
+  await t.receive(own, "append");
+
+  const rows = await t.messages();
+  assert.equal(
+    rows.filter((x) => x.includes("asked while you were down")).length,
+    1
+  );
+  assert.deepEqual(await t.messages(selfChat), []);
+  assert.equal(t.asks.length, 0);
+  assert.equal(t.sentTexts().length, sent);
+});
+
+test("an edited-in mention is answered once, without its old text as context", async () => {
+  const original = groupMessage("what time is lunch", { mention: false });
+  await t.receive(original);
+  await t.receive(groupMessage("I vote noodles", { mention: false }));
+  await t.receive(editOf(original, `@${BOT} what time is lunch?`));
+  await t.receive(editOf(original, `@${BOT} what time is lunch??`));
+
+  assert.equal(t.asks.length, 1);
+  assert.equal(t.asks[0].message, "what time is lunch?");
+  assert.match(contextOf(t.asks[0]), /I vote noodles/u);
+  assert.doesNotMatch(contextOf(t.asks[0]), /what time is lunch/u);
+});
+
+test("a disappearing message is read, a view-once one is not", async () => {
+  const plain = groupMessage(`@${BOT} vanishing question`);
+  await t.receive({
+    ...plain,
+    message: { ephemeralMessage: { message: plain.message } },
+  });
+  assert.equal(t.asks.at(-1)?.message, "vanishing question");
+
+  await t.receive({
+    ...groupMessage(""),
+    message: {
+      ephemeralMessage: {
+        message: { imageMessage: { caption: "once only", viewOnce: true } },
+      },
+    },
+  });
+  const rows = await t.messages();
+  assert.ok(rows.some((x) => x.includes("vanishing question")));
+  assert.ok(!rows.some((x) => x.includes("once only")));
+});
+
+test("a message that only decrypts on the second delivery is answered", async () => {
+  const msg = groupMessage(`@${BOT} can you read this?`);
+  await t.receive({ ...msg, message: undefined });
+  await t.receive(msg);
+  await t.receive(msg);
+  assert.equal(t.asks.length, 1);
+});
+
+test("messages sent during a turn are recorded before it ends", async () => {
+  const turn = Promise.withResolvers<string>();
+  t.eve.reply = () => turn.promise;
+  const answered = t.receive(groupMessage(`@${BOT} slow question`));
+  await waitFor(() => t.asks.length === 1, "the turn to start");
+  await t.receive(groupMessage("said meanwhile", { mention: false }));
+  const rows = await t.messages();
+  assert.ok(rows.includes("said meanwhile"));
+  turn.resolve("done");
+  await answered;
+  assert.equal(t.sentTexts().at(-1), "done");
+});
+
+test("a turn that fails leaves a short note instead of silence", async () => {
+  t.eve.reply = () => {
+    throw new Error("agent down");
+  };
+  await t.receive(groupMessage(`@${BOT} doomed question`));
+  assert.match(String(t.sentTexts().at(-1)), /^Something went wrong/u);
+});
+
+test("the bot's own reply in the self-chat is never answered", async () => {
+  const jid = `${BOT}@s.whatsapp.net`;
+  const echoes: Promise<void>[] = [];
+  // The echo can land before the send that caused it has resolved.
+  t.wa().hooks.onSend = (sent) => echoes.push(t.receive(sent));
+  await t.receive({
+    key: { fromMe: true, id: "note-to-self", remoteJid: jid },
+    message: { conversation: "remind me" },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+  });
+  await Promise.all(echoes);
+  t.wa().hooks.onSend = undefined;
+  assert.equal(echoes.length, 1);
+  assert.equal(t.asks.length, 1);
+});

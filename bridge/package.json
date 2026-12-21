@@ -4,9 +4,9 @@
   "private": true,
   "description": "Baileys bridge that connects a WhatsApp account to the eve agent for group chats.",
   "type": "module",
-  "main": "index.ts",
+  "main": "main.ts",
   "scripts": {
-    "start": "tsx index.ts",
+    "start": "tsx main.ts",
     "test": "tsx --test *.test.ts",
     "typecheck": "tsc --noEmit"
   },

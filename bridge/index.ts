@@ -3,6 +3,8 @@
 // media-ingestion pipeline (image/doc/audio download + caps + agent envelope)
 // and the connection lifecycle (start / reconnect / shutdown). Extract one
 // slice at a time, verified against a live socket — not a big-bang split.
+import { once } from "node:events";
+import { rename } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -16,10 +18,8 @@ import {
 import type {
   BaileysEventMap,
   ConnectionState,
-  WASocket,
   WAMessage,
   WAMessageKey,
-  WAMessageUpdate,
   proto,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
@@ -38,6 +38,7 @@ import {
 import { buildInviteMessage, inviteDedupKey } from "./invite.js";
 import type { InviteRequest } from "./invite.js";
 import { createJidQueue } from "./jid-queue.js";
+import { downloadCapped } from "./media-download.js";
 import {
   audioContent,
   classifyMessage,
@@ -48,6 +49,7 @@ import {
   messageText,
   phoneNumberJid,
   resolveSenderInfo,
+  unwrapEphemeral,
 } from "./message-parse.js";
 import { buildReportMessage, reportDedupKey } from "./report.js";
 import type { FeatureReport } from "./report.js";
@@ -66,7 +68,10 @@ import {
 } from "./trigger.js";
 import type { Bot } from "./trigger.js";
 import { bindEvents } from "./wa-events.js";
+import type { WhatsAppSocket } from "./wa-events.js";
+import { resolveWaVersion } from "./wa-version.js";
 import { createWhitelist } from "./whitelist.js";
+import { withTimeout } from "./with-timeout.js";
 
 const { dirname } = path;
 
@@ -163,6 +168,15 @@ const MESSAGES_CAP = Number(process.env.MESSAGES_CAP) || 50_000;
 const REACTIONS_CAP = Number(process.env.REACTIONS_CAP) || 50_000;
 // How long shutdown waits for in-flight message handlers before closing.
 const SHUTDOWN_DRAIN_MS = Number(process.env.SHUTDOWN_DRAIN_MS) || 8000;
+// How long shutdown then waits for open HTTP requests. With the drain above this
+// has to fit inside `drainingSeconds` in railway.json.
+const SERVER_CLOSE_MS = 2000;
+// How long a reply waits for a dropped connection to come back.
+const RECONNECT_WAIT_MS = 20_000;
+// Longest pause between connection attempts.
+const RECONNECT_MAX_DELAY_MS = 60_000;
+// Give up on an attachment that stalls, so it can't hold up the chat's replies.
+const MEDIA_TIMEOUT_MS = Number(process.env.MEDIA_TIMEOUT_MS) || 30_000;
 // Request WhatsApp's fuller history sync on link (set "false" to opt out).
 const SYNC_FULL_HISTORY = process.env.SYNC_FULL_HISTORY !== "false";
 
@@ -182,18 +196,72 @@ const chatQueue = createJidQueue();
 const sentStore = createSentStore();
 const msgRetryCounterCache = createCacheStore();
 
-/** Download a message's media to a buffer, with the standard reupload options. */
-const downloadBuffer = (sock: WASocket, msg: WAMessage): Promise<Buffer> =>
-  downloadMediaMessage(
-    msg,
-    "buffer",
-    {},
-    { logger, reuploadRequest: sock.updateMediaMessage }
+const sleep = (ms: number): Promise<void> =>
+  // oxlint-disable-next-line avoid-new, no-promise-executor-return -- wraps setTimeout callback API which cannot be awaited directly
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+// Live WhatsApp connection state, surfaced on GET /health for observability.
+// "connecting" until the socket first opens; flips to "open"/"close" thereafter.
+const health = { whatsapp: "connecting" };
+
+// Live socket + lifecycle state, used by the HTTP API and graceful shutdown.
+let currentSock: WhatsAppSocket | null = null;
+let server: ReturnType<typeof startServer> | null = null;
+let shuttingDown = false;
+let inFlight = 0;
+
+/** The connected socket. Throws when WhatsApp is down, for callers that can't wait. */
+const openSocket = (): WhatsAppSocket => {
+  if (!currentSock || health.whatsapp !== "open") {
+    throw new Error("WhatsApp socket not connected");
+  }
+  return currentSock;
+};
+
+/**
+ * The connected socket, waiting out a short reconnect. A turn can outlive the
+ * socket its message arrived on, so replies always ask for the current one.
+ */
+const waitForSocket = async (
+  deadline = Date.now() + RECONNECT_WAIT_MS
+): Promise<WhatsAppSocket> => {
+  if (health.whatsapp === "open" || Date.now() >= deadline) {
+    return openSocket();
+  }
+  await sleep(100);
+  return waitForSocket(deadline);
+};
+
+/**
+ * Download a message's media to a buffer, or null when it is over `maxBytes`.
+ * Asks the sender's phone to re-upload media WhatsApp has already expired.
+ */
+const downloadBuffer = (
+  msg: WAMessage,
+  maxBytes: number
+): Promise<Buffer | null> =>
+  downloadCapped(
+    () =>
+      downloadMediaMessage(
+        msg,
+        "stream",
+        {},
+        {
+          logger,
+          reuploadRequest: async (expired) => {
+            const sock = await waitForSocket();
+            return sock.updateMediaMessage(expired);
+          },
+        }
+      ),
+    { maxBytes, timeoutMs: MEDIA_TIMEOUT_MS }
   );
 
 /** Send a text message and remember it so decryption-retry receipts can be answered. */
 const sendText = async (
-  sock: WASocket,
+  sock: WhatsAppSocket,
   jid: string,
   text: string
 ): Promise<WAMessage | undefined> => {
@@ -202,15 +270,18 @@ const sendText = async (
   return sent;
 };
 
-// Live WhatsApp connection state, surfaced on GET /health for observability.
-// "connecting" until the socket first opens; flips to "open"/"close" thereafter.
-const health = { whatsapp: "connecting" };
+/** Show or clear "typing…". Best-effort: it must never cost anyone a reply. */
+const setPresence = async (
+  jid: string,
+  presence: "composing" | "paused"
+): Promise<void> => {
+  try {
+    await openSocket().sendPresenceUpdate(presence, jid);
+  } catch (error) {
+    logger.debug({ err: error, jid }, "presence update failed");
+  }
+};
 
-// Live socket + lifecycle state, used by the HTTP API and graceful shutdown.
-let currentSock: WASocket | null = null;
-let server: ReturnType<typeof startServer> | null = null;
-let shuttingDown = false;
-let inFlight = 0;
 // Oldest-known message per group (id + ts): the anchor for on-demand backfill.
 const anchors: Anchors = {};
 let anchorsDirty = false;
@@ -226,14 +297,7 @@ const requestBackfill = async (
   group: string,
   count: number
 ): Promise<{ anchor: string; requested: number }> => {
-  if (!currentSock) {
-    throw new Error("WhatsApp socket not connected");
-  }
-  if (typeof currentSock.fetchMessageHistory !== "function") {
-    throw new TypeError(
-      "fetchMessageHistory unavailable in this Baileys version"
-    );
-  }
+  const sock = openSocket();
   const anchor = anchors[group];
   if (!anchor?.id) {
     throw new Error("no anchor message yet for this group; let it sync first");
@@ -247,7 +311,7 @@ const requestBackfill = async (
     { anchor: anchor.id, count, group },
     "requesting history backfill"
   );
-  await currentSock.fetchMessageHistory(count, key, anchor.ts);
+  await sock.fetchMessageHistory(count, key, anchor.ts);
   return { anchor: anchor.id, requested: count };
 };
 
@@ -272,9 +336,7 @@ const sendReport = async (
     logger.warn("report received but MAINTAINER_JID is not configured");
     return { delivered: false };
   }
-  if (!currentSock) {
-    throw new Error("WhatsApp socket not connected");
-  }
+  const sock = openSocket();
   const key = reportDedupKey(report);
   if (reportedKeys.has(key)) {
     logger.info({ kind: report.kind }, "duplicate report, not re-sending");
@@ -285,11 +347,7 @@ const sendReport = async (
   // fails we drop the key again so a genuine retry can still get through.
   reportedKeys.add(key);
   try {
-    await sendText(
-      currentSock,
-      MAINTAINER_JID,
-      buildReportMessage(report, BOT_NAME)
-    );
+    await sendText(sock, MAINTAINER_JID, buildReportMessage(report, BOT_NAME));
   } catch (error) {
     reportedKeys.delete(key);
     throw error;
@@ -313,9 +371,7 @@ const sendInvite = async (
     logger.warn("invite received but MAINTAINER_JID is not configured");
     return { delivered: false };
   }
-  if (!currentSock) {
-    throw new Error("WhatsApp socket not connected");
-  }
+  const sock = openSocket();
   const key = inviteDedupKey(invite);
   if (invitedKeys.has(key)) {
     logger.info({ source: invite.source }, "duplicate invite, not re-sending");
@@ -326,11 +382,7 @@ const sendInvite = async (
   // genuine retry can still get through.
   invitedKeys.add(key);
   try {
-    await sendText(
-      currentSock,
-      MAINTAINER_JID,
-      buildInviteMessage(invite, BOT_NAME)
-    );
+    await sendText(sock, MAINTAINER_JID, buildInviteMessage(invite, BOT_NAME));
   } catch (error) {
     invitedKeys.delete(key);
     throw error;
@@ -352,15 +404,13 @@ const sendProactive = async (
     logger.warn({ jid }, "refusing proactive send to non-allowlisted jid");
     return { sent: false };
   }
-  if (!currentSock) {
-    throw new Error("WhatsApp socket not connected");
-  }
-  const sent = await sendText(currentSock, jid, text);
+  const sock = openSocket();
+  const sent = await sendText(sock, jid, text);
   await store.recordMessage(jid, {
     id: sent?.key?.id ?? undefined,
     n: BOT_NAME,
     role: "assistant",
-    s: userPart(currentSock.user?.id ?? ""),
+    s: userPart(sock.user?.id ?? ""),
     surface: "dm",
     t: Math.floor(Date.now() / 1000),
     x: text,
@@ -457,7 +507,7 @@ const rememberName = (user: string, name: string | undefined | null): void => {
 };
 
 /** The bot's identity from the live socket (phone number + @lid). */
-const getBot = (sock: WASocket): Bot => ({
+const getBot = (sock: WhatsAppSocket): Bot => ({
   lid: userPart(sock.user?.lid ?? "") || null,
   number: userPart(sock.user?.id ?? ""),
 });
@@ -472,13 +522,13 @@ const updateAnchor = (jid: string, msg: WAMessage): void => {
   }
 };
 
-/** Dedup a history message id against the seen-set; returns false if already seen. */
+/** Dedup a history message id; false if this process or a live event recorded it. */
 const dedupeHistoryMsgId = (msgId: string | null | undefined): boolean => {
   // no id → can't dedup, allow through
   if (!msgId) {
     return true;
   }
-  if (historySeen.has(msgId)) {
+  if (historySeen.has(msgId) || processedIds.has(msgId)) {
     return false;
   }
   historySeen.add(msgId);
@@ -551,7 +601,8 @@ const recordHistoryReactions = async (
  * clean. Reaction backfill is best-effort: WhatsApp includes whatever reactions
  * it has on the synced record, not a guaranteed-complete history.
  */
-const recordHistoryMessage = async (msg: WAMessage): Promise<void> => {
+const recordHistoryMessage = async (raw: WAMessage): Promise<void> => {
+  const msg = { ...raw, message: unwrapEphemeral(raw?.message) };
   const jid = msg?.key?.remoteJid ?? "";
   const isGroup = jid.endsWith("@g.us");
   const isDM =
@@ -592,19 +643,16 @@ const maxImageBytes = Number(MAX_IMAGE_BYTES) || 4 * 1024 * 1024;
  * the download fails. We don't resize: WhatsApp already compresses images and
  * Anthropic downsizes anything large server-side.
  */
-const downloadImage = async (
-  sock: WASocket,
-  msg: WAMessage
-): Promise<Media | null> => {
+const downloadImage = async (msg: WAMessage): Promise<Media | null> => {
   const image = msg.message?.imageMessage;
   if (!image) {
     return null;
   }
   try {
-    const buf = await downloadBuffer(sock, msg);
-    if (!buf?.length || buf.length > maxImageBytes) {
+    const buf = await downloadBuffer(msg, maxImageBytes);
+    if (!buf?.length) {
       logger.warn(
-        { bytes: buf?.length ?? 0, cap: maxImageBytes },
+        { cap: maxImageBytes },
         "image skipped (empty or over size cap)"
       );
       return null;
@@ -650,10 +698,7 @@ type DocResult =
  * downloadMediaMessage unwraps documentWithCaptionMessage internally, so the
  * captioned shape downloads fine.
  */
-const downloadDocument = async (
-  sock: WASocket,
-  msg: WAMessage
-): Promise<DocResult | null> => {
+const downloadDocument = async (msg: WAMessage): Promise<DocResult | null> => {
   const doc = documentContent(msg.message);
   if (!doc) {
     return null;
@@ -661,10 +706,10 @@ const downloadDocument = async (
   const fileName = doc.fileName ?? null;
   const mime = doc.mimetype ?? null;
   try {
-    const buf = await downloadBuffer(sock, msg);
-    if (!buf?.length || buf.length > maxDocBytes) {
+    const buf = await downloadBuffer(msg, maxDocBytes);
+    if (!buf?.length) {
       logger.warn(
-        { bytes: buf?.length ?? 0, cap: maxDocBytes, fileName },
+        { cap: maxDocBytes, fileName },
         "document skipped (empty or over size cap)"
       );
       return null;
@@ -718,10 +763,7 @@ const downloadDocument = async (
  * (in which case the transcript keeps the [audio] placeholder). Claude can't
  * hear audio, so we transcribe here and forward the text.
  */
-const downloadAudio = async (
-  sock: WASocket,
-  msg: WAMessage
-): Promise<string | null> => {
+const downloadAudio = async (msg: WAMessage): Promise<string | null> => {
   if (!transcribeCfg) {
     return null;
   }
@@ -738,10 +780,10 @@ const downloadAudio = async (
     return null;
   }
   try {
-    const buf = await downloadBuffer(sock, msg);
-    if (!buf?.length || buf.length > maxAudioBytes) {
+    const buf = await downloadBuffer(msg, maxAudioBytes);
+    if (!buf?.length) {
       logger.warn(
-        { bytes: buf?.length ?? 0, cap: maxAudioBytes },
+        { cap: maxAudioBytes },
         "voice note skipped (empty or over size cap)"
       );
       return null;
@@ -769,7 +811,6 @@ const downloadAudio = async (
  * group don't each cost a fetch.
  */
 const collectAttachments = async (
-  sock: WASocket,
   msg: WAMessage,
   hasImage: boolean,
   hasDocument: boolean,
@@ -779,13 +820,13 @@ const collectAttachments = async (
   let docContext: string[] | undefined;
   let transcript: string | undefined;
   if (VISION_ENABLED === "true" && hasImage) {
-    const img = await downloadImage(sock, msg);
+    const img = await downloadImage(msg);
     if (img) {
       media = [img];
     }
   }
   if (DOCS_ENABLED === "true" && hasDocument) {
-    const doc = await downloadDocument(sock, msg);
+    const doc = await downloadDocument(msg);
     if (doc?.kind === "media") {
       media = [...(media ?? []), doc.media];
     } else if (doc?.kind === "text") {
@@ -793,7 +834,7 @@ const collectAttachments = async (
     }
   }
   if (AUDIO_ENABLED === "true" && hasAudio) {
-    transcript = (await downloadAudio(sock, msg)) ?? undefined;
+    transcript = (await downloadAudio(msg)) ?? undefined;
   }
   return { docContext, media, transcript };
 };
@@ -821,21 +862,20 @@ const noCaptionNote = (
  * what was just said in this thread without us reintroducing the stale-reply
  * bug (that lived in the continuation token, not here).
  *
- * `records` are store rows oldest->newest. The LAST row is the current inbound
- * message (recorded before this runs) and is sent separately as `message`, so
- * we drop it to avoid duplicating it. Each remaining row becomes a `Name: text`
+ * `records` are store rows oldest->newest. The current message (`currentId`) is
+ * sent separately as `message`, so its row is dropped; for an edit that row
+ * still holds the text from before the edit. Without an id, the last row is
+ * taken to be it. Each remaining row becomes a `Name: text`
  * line; the bot's own lines (role "assistant") are labelled with BOT_NAME.
  * Returns null when there's nothing useful to show.
  */
 const buildConversationContext = (
   records: MessageRecord[],
-  { surface }: { surface?: string } = {}
+  { currentId, surface }: { currentId?: string | null; surface?: string }
 ): string | null => {
-  if (records.length < 2) {
-    return null;
-  }
-  // Drop the last row: it's the current message, already sent as `message`.
-  const prior = records.slice(0, -1);
+  const prior = currentId
+    ? records.filter((r) => r.id !== currentId)
+    : records.slice(0, -1);
   const lines: string[] = [];
   for (const r of prior) {
     const raw = typeof r.x === "string" ? r.x.trim() : "";
@@ -852,15 +892,9 @@ const buildConversationContext = (
   const header =
     surface === "dm"
       ? "Recent conversation (most recent last), for context only:"
-      : "Recent group messages (you only see messages that tag you), most recent last, for context only:";
+      : "Recent group messages, most recent last, for context only:";
   return `${header}\n${lines.join("\n")}`;
 };
-
-const sleep = (ms: number): Promise<void> =>
-  // oxlint-disable-next-line avoid-new, no-promise-executor-return -- wraps setTimeout callback API which cannot be awaited directly
-  new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 
 // The HTTP client for the eve agent (retry/backoff lives in agent-client.ts).
 const askAgent = createAgentClient({
@@ -871,7 +905,10 @@ const askAgent = createAgentClient({
   timeoutMs: AGENT_TIMEOUT_MS,
 });
 
-/** Record an inbound live message body and any extracted URL resources. */
+/**
+ * Record an inbound live message body and any extracted URL resources. Logs a
+ * failed write instead of rejecting: it must not cost anyone a reply.
+ */
 const recordInboundMessage = async (
   jid: string,
   msg: WAMessage,
@@ -884,18 +921,22 @@ const recordInboundMessage = async (
   placeholder: string | null
 ): Promise<void> => {
   rememberName(sender, senderName);
-  await store.recordMessage(jid, {
-    id: msgId ?? undefined,
-    n: senderName,
-    role: "user",
-    s: sender,
-    surface,
-    t: ts,
-    x: text || (placeholder as string),
-  });
-  for (const url of extractUrls(text)) {
-    // oxlint-disable-next-line no-await-in-loop -- sequential: resource records must preserve insertion order
-    await store.recordResource(jid, { n: senderName, s: sender, t: ts, url });
+  try {
+    await store.recordMessage(jid, {
+      id: msgId ?? undefined,
+      n: senderName,
+      role: "user",
+      s: sender,
+      surface,
+      t: ts,
+      x: text || (placeholder as string),
+    });
+    for (const url of extractUrls(text)) {
+      // oxlint-disable-next-line no-await-in-loop -- sequential: resource records must preserve insertion order
+      await store.recordResource(jid, { n: senderName, s: sender, t: ts, url });
+    }
+  } catch (error) {
+    logger.error({ err: error, jid }, "failed to record message");
   }
 };
 
@@ -976,7 +1017,6 @@ const resolveAgentTrigger = (
 
 /** Build context, call the agent, send the reply, and record it in the store. */
 const sendAgentReply = async (
-  sock: WASocket,
   bot: Bot,
   jid: string,
   prompt: string,
@@ -985,12 +1025,14 @@ const sendAgentReply = async (
   senderName: string | undefined,
   surface: "dm" | "group",
   senderPhone: string | null,
+  // Id of the message being answered, so its own row stays out of the context.
+  currentId: string | null | undefined,
   extraContext?: string[]
 ): Promise<void> => {
   const context: string[] = [];
   try {
     const recent = await store.recentMessages(jid, 12);
-    const block = buildConversationContext(recent, { surface });
+    const block = buildConversationContext(recent, { currentId, surface });
     if (block) {
       context.push(block);
     }
@@ -1006,7 +1048,7 @@ const sendAgentReply = async (
     context.push(...extraContext);
   }
   logger.info({ hasMedia: Boolean(media), jid, sender }, "forwarding to agent");
-  await sock.sendPresenceUpdate("composing", jid);
+  await setPresence(jid, "composing");
   const result = await askAgent({
     context: context.length ? context : undefined,
     media,
@@ -1017,10 +1059,10 @@ const sendAgentReply = async (
     surface,
     token: jid,
   });
-  await sock.sendPresenceUpdate("paused", jid);
+  await setPresence(jid, "paused");
   const { reply } = result;
   if (reply) {
-    const sent = await sendText(sock, jid, reply);
+    const sent = await sendText(await waitForSocket(), jid, reply);
     // Record the bot's own reply so the transcript is two-sided.
     await store.recordMessage(jid, {
       id: sent?.key?.id ?? undefined,
@@ -1037,13 +1079,12 @@ const sendAgentReply = async (
 /**
  * Reply to an edited message when the edit added an @-mention of the bot (group
  * only) and we haven't already replied to that message. An edit's new content
- * rides in a protocolMessage / update rather than a fresh message body, so it
+ * rides in a protocolMessage rather than a fresh message body, so it
  * slips past the normal trigger path; this is the catch for it. Deduped via
  * repliedIds so it can never double-reply, and additive: normal messages are
  * untouched.
  */
 const replyToEditIfMentioned = async (
-  sock: WASocket,
   bot: Bot,
   jid: string,
   key: WAMessageKey,
@@ -1077,7 +1118,6 @@ const replyToEditIfMentioned = async (
   const senderPhone = userPart(phoneNumberJid(key) ?? "") || null;
   logger.info({ jid, targetId }, "replying to an edited-in mention");
   await sendAgentReply(
-    sock,
     bot,
     jid,
     triggeredText,
@@ -1085,16 +1125,15 @@ const replyToEditIfMentioned = async (
     sender,
     senderName,
     "group",
-    senderPhone
+    senderPhone,
+    targetId
   );
 };
 
 /**
  * Collect any attachments (image/PDF media, document text, a transcribed voice
  * note), build the prompt to forward (caption / cleaned mention / transcript /
- * no-caption anchor), and dispatch the reply to the agent. Split out of
- * handleUpsertMessage to keep it under the complexity budget. Returns the
- * triggered result, or undefined when there was nothing worth sending.
+ * no-caption anchor), and dispatch the reply to the agent.
  */
 const collectAndDispatch = async (args: {
   bot: Bot;
@@ -1108,13 +1147,11 @@ const collectAndDispatch = async (args: {
   sender: string;
   senderName: string | undefined;
   senderPhone: string | null;
-  sock: WASocket;
   surface: "dm" | "group";
   text: string;
   triggeredText: string | null;
-}): Promise<{ jid: string; triggered: true } | undefined> => {
+}): Promise<void> => {
   const { media, docContext, transcript } = await collectAttachments(
-    args.sock,
     args.msg,
     args.hasImage,
     args.hasDocument,
@@ -1128,7 +1165,6 @@ const collectAndDispatch = async (args: {
     return;
   }
   await sendAgentReply(
-    args.sock,
     args.bot,
     args.jid,
     prompt,
@@ -1137,21 +1173,83 @@ const collectAndDispatch = async (args: {
     args.senderName,
     args.surface,
     args.senderPhone,
+    args.msgId,
     docContext
   );
   markReplied(args.msgId);
-  return { jid: args.jid, triggered: true };
+};
+
+/** Send a graceful failure note to the user and record it in the store. */
+const sendGracefulFailure = async (
+  bot: Bot,
+  triggeredJid: string
+): Promise<void> => {
+  const note =
+    "Something went wrong handling that one - give it a moment and try again.";
+  try {
+    await sendText(await waitForSocket(), triggeredJid, note);
+  } catch (sendError) {
+    logger.error(
+      { err: sendError, jid: triggeredJid },
+      "failed to send graceful failure note"
+    );
+  }
+  // Record the note too, guarded separately so a logging failure can't crash the loop.
+  try {
+    await store.recordMessage(triggeredJid, {
+      n: BOT_NAME,
+      role: "assistant",
+      s: bot.number as string,
+      surface: triggeredJid.endsWith("@g.us") ? "group" : "dm",
+      t: Math.floor(Date.now() / 1000),
+      x: note,
+    });
+  } catch (recordError) {
+    logger.error(
+      { err: recordError, jid: triggeredJid },
+      "failed to record graceful failure note"
+    );
+  }
 };
 
 /**
- * Handle a single message from messages.upsert. Extracted to reduce complexity
- * of the event handler.
+ * Answer on the chat's serial queue: same-chat replies stay in arrival order,
+ * different chats run concurrently. Never rejects. A failed answer gets one
+ * short note, so nobody who asked is left in silence.
+ */
+const queueAnswer = (
+  jid: string,
+  bot: Bot,
+  answer: () => Promise<void>
+): Promise<void> =>
+  chatQueue.run(jid, async () => {
+    try {
+      await answer();
+    } catch (error) {
+      logger.error({ err: error, jid }, "failed to answer message");
+      await sendGracefulFailure(bot, jid);
+    }
+  });
+
+/**
+ * Handle a single message from messages.upsert: record it now, then queue the
+ * answer if it asks for one. Recording doesn't wait for the queue, so a message
+ * sent while the bot is busy still reaches the transcript. Everything up to the
+ * first await is synchronous, which keeps the queue in arrival order.
+ *
+ * `recordOnly` is for messages the bridge catches up on after being offline.
  */
 const handleUpsertMessage = async (
-  msg: WAMessage,
-  sock: WASocket,
-  bot: Bot
-): Promise<{ jid: string; triggered: true } | undefined> => {
+  raw: WAMessage,
+  bot: Bot,
+  recordOnly: boolean
+): Promise<void> => {
+  const msg = { ...raw, message: unwrapEphemeral(raw.message) };
+  // Baileys also echoes the bot's own sends as catch-up messages; those are
+  // recorded when they are sent.
+  if (recordOnly && msg.key.fromMe) {
+    return;
+  }
   // Our own identities, so classifyMessage can recognise the account's
   // self-chat (the one place a fromMe message is kept).
   const selfIds = new Set([bot.number, bot.lid].filter(Boolean) as string[]);
@@ -1167,15 +1265,18 @@ const handleUpsertMessage = async (
   // original message id, so catch them before the processed-id dedup below.
   const edit = extractEdit(msg.message);
   if (edit) {
-    await replyToEditIfMentioned(
-      sock,
-      bot,
-      jid,
-      msg.key,
-      edit.edited,
-      edit.targetId,
-      msg.pushName ?? undefined
-    );
+    if (!recordOnly) {
+      await queueAnswer(jid, bot, () =>
+        replyToEditIfMentioned(
+          bot,
+          jid,
+          msg.key,
+          edit.edited,
+          edit.targetId,
+          msg.pushName ?? undefined
+        )
+      );
+    }
     return;
   }
 
@@ -1189,11 +1290,13 @@ const handleUpsertMessage = async (
   if (msg.key.fromMe && sentStore.get({ id: msgId, remoteJid: jid })) {
     return;
   }
-  if (msgId) {
-    if (processedIds.has(msgId)) {
-      logger.debug({ jid, msgId }, "skipping already-processed message");
-      return;
-    }
+  if (msgId && processedIds.has(msgId)) {
+    logger.debug({ jid, msgId }, "skipping already-processed message");
+    return;
+  }
+  // A message that failed to decrypt arrives empty first, then again under the
+  // same id once the sender retries, so only one with content counts as seen.
+  if (msgId && msg.message) {
     markProcessed(msgId);
   }
 
@@ -1222,7 +1325,7 @@ const handleUpsertMessage = async (
   // Capture every message into the buffer (powers recap + resources)
   // BEFORE any reply gating, so the transcript stays complete even for
   // DMs we won't answer. Caption-less media records as its typed placeholder.
-  await recordInboundMessage(
+  const recorded = recordInboundMessage(
     jid,
     msg,
     msgId,
@@ -1233,6 +1336,10 @@ const handleUpsertMessage = async (
     text,
     placeholder
   );
+  if (recordOnly) {
+    await recorded;
+    return;
+  }
 
   const trigger = resolveAgentTrigger(
     msg,
@@ -1248,6 +1355,7 @@ const handleUpsertMessage = async (
     senderPhone
   );
   if (!trigger) {
+    await recorded;
     return;
   }
 
@@ -1255,22 +1363,29 @@ const handleUpsertMessage = async (
 
   // Collect any attachments, build the prompt (caption / transcript / anchor)
   // and forward to the agent.
-  return collectAndDispatch({
-    bot,
-    hasAudio,
-    hasDocument,
-    hasImage,
-    isDM,
-    jid,
-    msg,
-    msgId,
-    sender,
-    senderName,
-    senderPhone,
-    sock,
-    surface,
-    text,
-    triggeredText,
+  await queueAnswer(jid, bot, async () => {
+    await recorded;
+    // Checked again now that any send ahead of this in the queue has finished:
+    // answering the bot's own reply in the self-chat would never stop.
+    if (msg.key.fromMe && sentStore.get({ id: msgId, remoteJid: jid })) {
+      return;
+    }
+    await collectAndDispatch({
+      bot,
+      hasAudio,
+      hasDocument,
+      hasImage,
+      isDM,
+      jid,
+      msg,
+      msgId,
+      sender,
+      senderName,
+      senderPhone,
+      surface,
+      text,
+      triggeredText,
+    });
   });
 };
 
@@ -1319,40 +1434,6 @@ const processReactionItem = async (
   });
 };
 
-/** Send a graceful failure note to the user and record it in the store. */
-const sendGracefulFailure = async (
-  sock: WASocket,
-  bot: Bot,
-  triggeredJid: string
-): Promise<void> => {
-  const note =
-    "Something went wrong handling that one - give it a moment and try again.";
-  try {
-    await sendText(sock, triggeredJid, note);
-  } catch (sendError) {
-    logger.error(
-      { err: sendError, jid: triggeredJid },
-      "failed to send graceful failure note"
-    );
-  }
-  // Record the note too, guarded separately so a logging failure can't crash the loop.
-  try {
-    await store.recordMessage(triggeredJid, {
-      n: BOT_NAME,
-      role: "assistant",
-      s: bot.number as string,
-      surface: triggeredJid.endsWith("@g.us") ? "group" : "dm",
-      t: Math.floor(Date.now() / 1000),
-      x: note,
-    });
-  } catch (recordError) {
-    logger.error(
-      { err: recordError, jid: triggeredJid },
-      "failed to record graceful failure note"
-    );
-  }
-};
-
 /**
  * A closed connection's error carries the status code Baileys uses to decide
  * whether we were logged out. Baileys wraps it in a Boom error (`.output.statusCode`);
@@ -1360,114 +1441,116 @@ const sendGracefulFailure = async (
  */
 type DisconnectError = Error & { output?: { statusCode?: number } };
 
+// Connection attempts since the socket last opened; sets the pause before the next.
+let failedConnects = 0;
+
+/**
+ * Connect again, and keep trying until a socket exists. The first attempt is
+ * immediate, because WhatsApp drops the connection as a normal part of pairing;
+ * after that the pause doubles up to RECONNECT_MAX_DELAY_MS.
+ */
+const reconnect = async (): Promise<void> => {
+  const pause =
+    failedConnects === 0
+      ? 0
+      : Math.min(1000 * 2 ** (failedConnects - 1), RECONNECT_MAX_DELAY_MS);
+  failedConnects += 1;
+  await sleep(pause);
+  if (shuttingDown) {
+    return;
+  }
+  try {
+    // oxlint-disable-next-line no-use-before-define -- start defined later in module order
+    await start();
+  } catch (error) {
+    logger.error({ err: error }, "reconnect failed, trying again");
+    await reconnect();
+  }
+};
+
+/**
+ * WhatsApp unlinked this device, so its login is dead. While it stays in
+ * AUTH_DIR Baileys keeps trying it and never offers a new QR. Moved aside rather
+ * than deleted; false when that failed and reconnecting would be pointless.
+ */
+const retireLogin = async (): Promise<boolean> => {
+  const retired = `${path.resolve(AUTH_DIR)}.logged-out-${Date.now()}`;
+  try {
+    await rename(AUTH_DIR, retired);
+  } catch (error) {
+    logger.error(
+      { authDir: AUTH_DIR, err: error },
+      "logged out, and the old login could not be moved aside: empty AUTH_DIR and restart to pair again"
+    );
+    return false;
+  }
+  logger.warn(
+    { retired },
+    "logged out: pair again with the QR or pairing code"
+  );
+  return true;
+};
+
 /** Handle connection.update events on the Baileys socket. */
-const handleConnectionUpdate = (update: Partial<ConnectionState>): void => {
+const handleConnectionUpdate = async (
+  sock: WhatsAppSocket,
+  update: Partial<ConnectionState>
+): Promise<void> => {
+  // A late event from a socket we have already replaced.
+  if (sock !== currentSock) {
+    return;
+  }
   const { connection, lastDisconnect, qr } = update;
   if (qr && !PAIRING_NUMBER) {
     logger.info("Scan this QR code with WhatsApp > Linked devices:");
     qrcode.generate(qr, { small: true });
   }
   if (connection === "open") {
+    failedConnects = 0;
     health.whatsapp = "open";
     logger.info("Connected to WhatsApp.");
   }
   if (connection === "close") {
+    currentSock = null;
     health.whatsapp = "close";
     const code = (lastDisconnect?.error as DisconnectError | undefined)?.output
       ?.statusCode;
     const loggedOut = code === DisconnectReason.loggedOut;
-    logger.warn(
-      { code },
-      loggedOut ? "logged out" : "connection closed, reconnecting"
-    );
-    if (!shuttingDown && !loggedOut) {
-      // oxlint-disable-next-line prefer-await-to-then, prefer-await-to-callbacks, no-use-before-define -- fire-and-forget in sync event handler; cannot await; start defined later in module order
-      start().catch((error) => logger.error({ error }, "reconnect failed"));
+    logger.warn({ code }, loggedOut ? "logged out" : "connection closed");
+    if (shuttingDown || (loggedOut && !(await retireLogin()))) {
+      return;
     }
+    await reconnect();
   }
-};
-
-/** Handle messages.upsert events: route and reply to incoming messages. */
-const handleMessagesUpsert = async (
-  sock: WASocket,
-  { messages, type }: BaileysEventMap["messages.upsert"]
-): Promise<void> => {
-  if (type !== "notify") {
-    return;
-  }
-  if (shuttingDown) {
-    return;
-  }
-  const bot = getBot(sock);
-
-  // Handle each message on its chat's serial queue: same-chat messages stay in
-  // delivery order (enqueued in batch order), different chats run concurrently.
-  // inFlight is bumped synchronously so shutdown drains queued work too.
-  const pending = messages.map((msg) => {
-    const jid = msg.key.remoteJid ?? "";
-    inFlight += 1;
-    return chatQueue.run(jid, async () => {
-      // Track whether this message triggered a reply, so the catch can decide
-      // whether the user is owed a graceful failure note (vs silent capture).
-      let triggeredJid = "";
-      try {
-        const result = await handleUpsertMessage(msg, sock, bot);
-        if (result?.triggered) {
-          triggeredJid = result.jid;
-        }
-      } catch (error) {
-        const sender = userPart(msg.key.participant ?? "");
-        logger.error(
-          { error, jid, sender, triggered: Boolean(triggeredJid) },
-          "failed to handle message"
-        );
-        // If a triggered message ultimately failed, don't leave the user in
-        // silence. Send one short plain line.
-        if (triggeredJid) {
-          await sendGracefulFailure(sock, bot, triggeredJid);
-        }
-      } finally {
-        inFlight -= 1;
-      }
-    });
-  });
-  await Promise.all(pending);
 };
 
 /**
- * Handle one messages.update entry: an edit that may @-mention the bot. Queued
- * on the same per-chat queue as upserts so an edited-in mention can't interleave
- * with an in-flight reply for the same chat. No-ops on receipt/status updates
- * with no edited body (the common case).
+ * Handle messages.upsert events: record every message, answer the live ones.
+ * Baileys marks what arrived while the bridge was offline as "append" and has
+ * already acknowledged it, so this is the only chance to record it. Those are
+ * never answered: the moment has passed.
  */
-const queueEditReply = (sock: WASocket, u: WAMessageUpdate): void => {
-  const newMsg = u?.update?.message;
-  if (!newMsg) {
-    return;
-  }
-  const jid = u.key?.remoteJid ?? "";
-  inFlight += 1;
-  void chatQueue.run(jid, async () => {
+const handleMessagesUpsert = async (
+  sock: WhatsAppSocket,
+  { messages, type }: BaileysEventMap["messages.upsert"]
+): Promise<void> => {
+  const bot = getBot(sock);
+  const recordOnly = type !== "notify" || shuttingDown;
+  // inFlight is bumped synchronously so shutdown drains queued work too.
+  const pending = messages.map(async (msg) => {
+    inFlight += 1;
     try {
-      const bot = getBot(sock);
-      const edit = extractEdit(newMsg);
-      const editedContent = edit ? edit.edited : newMsg;
-      const targetId = edit ? edit.targetId : u.key?.id;
-      await replyToEditIfMentioned(
-        sock,
-        bot,
-        jid,
-        u.key,
-        editedContent,
-        targetId,
-        u.update?.pushName ?? undefined
-      );
+      await handleUpsertMessage(msg, bot, recordOnly);
     } catch (error) {
-      logger.error({ error }, "failed to handle message update");
+      logger.error(
+        { err: error, jid: msg.key?.remoteJid },
+        "failed to handle message"
+      );
     } finally {
       inFlight -= 1;
     }
   });
+  await Promise.all(pending);
 };
 
 /** Handle messaging-history.set events: backfill older messages into the store. */
@@ -1496,9 +1579,10 @@ const handleHistorySet = async ({
   }
 };
 
-const start = async (): Promise<void> => {
+/** The real connection: Baileys with the auth files on the volume. */
+const connectBaileys = async (): Promise<WhatsAppSocket> => {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await resolveWaVersion(fetchLatestBaileysVersion, logger);
 
   const sock = makeWASocket({
     auth: {
@@ -1525,9 +1609,9 @@ const start = async (): Promise<void> => {
     // Pull WhatsApp's fuller history on link so backfill has something to ingest.
     shouldSyncHistoryMessage: () => true,
     syncFullHistory: SYNC_FULL_HISTORY,
-    version,
+    ...(version && { version }),
   });
-  currentSock = sock;
+  sock.ev.on("creds.update", saveCreds);
 
   // Pairing-code login (alternative to QR) for first run on a headless host.
   if (PAIRING_NUMBER && !sock.authState.creds.registered) {
@@ -1540,12 +1624,20 @@ const start = async (): Promise<void> => {
       }
     }, 3000);
   }
+  return sock;
+};
+
+// How `start` gets its socket; `main` swaps in a fake for tests.
+let connect = connectBaileys;
+
+const start = async (): Promise<void> => {
+  const sock = await connect();
+  currentSock = sock;
 
   // All handlers registered through one typed binder: each arg is typed against
   // Baileys' BaileysEventMap, so payloads get full IntelliSense/compile checks.
   bindEvents(sock, {
-    "connection.update": handleConnectionUpdate,
-    "creds.update": saveCreds,
+    "connection.update": (update) => handleConnectionUpdate(sock, update),
     // Emoji reactions arrive on their own event. Capture them so the agent can
     // answer "most liked / most reacted" asks. Reactions never trigger a reply.
     "messages.reaction": async (items) => {
@@ -1558,17 +1650,8 @@ const start = async (): Promise<void> => {
         }
       }
     },
-    // Edits delivered via messages.update (some clients/versions deliver the edit
-    // here rather than as an upsert). Mirror the upsert edit path so a mention
-    // typed in via an edit still triggers a reply.
-    "messages.update": (updates) => {
-      if (shuttingDown) {
-        return;
-      }
-      for (const u of updates ?? []) {
-        queueEditReply(sock, u);
-      }
-    },
+    // Edits arrive here too. Baileys repeats each one on messages.update, but
+    // only after the upsert, so nothing listens to that.
     "messages.upsert": (payload) => handleMessagesUpsert(sock, payload),
     // History sync delivers older messages. Record-only: history never triggers a reply.
     "messaging-history.set": handleHistorySet,
@@ -1580,7 +1663,7 @@ const start = async (): Promise<void> => {
  * doesn't drop work or force a QR re-pair. We end() the socket (drops the
  * connection) rather than logout() (which would unlink the device and re-pair).
  */
-const shutdown = async (signal: string): Promise<void> => {
+export const shutdown = async (signal: string): Promise<void> => {
   if (shuttingDown) {
     return;
   }
@@ -1604,17 +1687,15 @@ const shutdown = async (signal: string): Promise<void> => {
   } catch (error) {
     logger.warn({ error }, "failed to flush anchors on shutdown");
   }
-  try {
-    // oxlint-disable-next-line avoid-new, no-promise-executor-return, prefer-await-to-callbacks -- wraps server.close() callback which cannot be awaited
-    await new Promise<void>((resolve) => {
-      if (server) {
-        server.close(() => resolve());
-      } else {
-        resolve();
-      }
-    });
-  } catch (error) {
-    logger.warn({ error }, "error closing HTTP server");
+  if (server) {
+    server.close();
+    try {
+      await withTimeout(once(server, "close"), SERVER_CLOSE_MS, "server close");
+    } catch (error) {
+      // One hung request would otherwise hold the process open until it is killed.
+      logger.warn({ err: error }, "closing open HTTP connections");
+      server.closeAllConnections();
+    }
   }
   try {
     currentSock?.end?.(new Error("shutdown"));
@@ -1622,12 +1703,16 @@ const shutdown = async (signal: string): Promise<void> => {
     // best-effort
   }
   logger.info("shutdown complete");
-  process.exit(0);
 };
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
 
-const main = async (): Promise<void> => {
+/**
+ * Restore state and connect. `main.ts` runs it against Baileys; the e2e tests
+ * pass a fake socket, so the whole message path runs with no WhatsApp.
+ */
+export const main = async (
+  connectSocket: () => Promise<WhatsAppSocket> = connectBaileys
+): Promise<void> => {
+  connect = connectSocket;
   // Seed cross-restart state so we don't re-reply to redelivered messages and
   // can anchor on-demand backfill from where we left off.
   try {
@@ -1640,9 +1725,3 @@ const main = async (): Promise<void> => {
   }
   await start();
 };
-
-// oxlint-disable-next-line prefer-await-to-then, prefer-await-to-callbacks -- top-level entry; cannot be awaited at module scope
-main().catch((error) => {
-  logger.error({ error }, "fatal");
-  process.exit(1);
-});
