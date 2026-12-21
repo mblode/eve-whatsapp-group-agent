@@ -273,6 +273,32 @@ const sendText = async (
   return sent;
 };
 
+/**
+ * Record something the bot said, so the transcript is two-sided. Never throws:
+ * the message is already out, and an error here would read as a failed send and
+ * get it sent again or followed by a failure note.
+ */
+const recordOwnMessage = async (
+  jid: string,
+  text: string,
+  botNumber: string | undefined,
+  sent?: WAMessage
+): Promise<void> => {
+  try {
+    await store.recordMessage(jid, {
+      id: sent?.key?.id ?? undefined,
+      n: BOT_NAME,
+      role: "assistant",
+      s: botNumber ?? "",
+      surface: jid.endsWith("@g.us") ? "group" : "dm",
+      t: Math.floor(Date.now() / 1000),
+      x: text,
+    });
+  } catch (error) {
+    logger.error({ err: error, jid }, "failed to record the bot's own message");
+  }
+};
+
 /** Show or clear "typing…". Best-effort: it must never cost anyone a reply. */
 const setPresence = async (
   jid: string,
@@ -409,15 +435,7 @@ const sendProactive = async (
   }
   const sock = openSocket();
   const sent = await sendText(sock, jid, text);
-  await store.recordMessage(jid, {
-    id: sent?.key?.id ?? undefined,
-    n: BOT_NAME,
-    role: "assistant",
-    s: userPart(sock.user?.id ?? ""),
-    surface: "dm",
-    t: Math.floor(Date.now() / 1000),
-    x: text,
-  });
+  await recordOwnMessage(jid, text, userPart(sock.user?.id ?? ""), sent);
   return { sent: true };
 };
 
@@ -1066,16 +1084,7 @@ const sendAgentReply = async (
   const { reply } = result;
   if (reply) {
     const sent = await sendText(await waitForSocket(), jid, reply);
-    // Record the bot's own reply so the transcript is two-sided.
-    await store.recordMessage(jid, {
-      id: sent?.key?.id ?? undefined,
-      n: BOT_NAME,
-      role: "assistant",
-      s: bot.number as string,
-      surface,
-      t: Math.floor(Date.now() / 1000),
-      x: reply,
-    });
+    await recordOwnMessage(jid, reply, bot.number, sent);
   }
 };
 
@@ -1197,22 +1206,7 @@ const sendGracefulFailure = async (
       "failed to send graceful failure note"
     );
   }
-  // Record the note too, guarded separately so a logging failure can't crash the loop.
-  try {
-    await store.recordMessage(triggeredJid, {
-      n: BOT_NAME,
-      role: "assistant",
-      s: bot.number as string,
-      surface: triggeredJid.endsWith("@g.us") ? "group" : "dm",
-      t: Math.floor(Date.now() / 1000),
-      x: note,
-    });
-  } catch (recordError) {
-    logger.error(
-      { err: recordError, jid: triggeredJid },
-      "failed to record graceful failure note"
-    );
-  }
+  await recordOwnMessage(triggeredJid, note, bot.number);
 };
 
 /**

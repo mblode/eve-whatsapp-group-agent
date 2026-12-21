@@ -20,6 +20,7 @@ import type * as Bridge from "./index.js";
 
 export const GROUP = "120000000000000001@g.us";
 export const BOT = "15555550100";
+export const MAINTAINER = "15555550102@s.whatsapp.net";
 const SECRET = "test-secret";
 
 type FakeSocket = ReturnType<typeof createFakeSocket>;
@@ -112,6 +113,7 @@ export const startBridge = async () => {
     AUTH_DIR: authDir,
     EVE_URL: `http://127.0.0.1:${(eveServer.address() as AddressInfo).port}`,
     LOG_LEVEL: "silent",
+    MAINTAINER_JID: MAINTAINER,
     PORT: String(port),
     WHATSAPP_BRIDGE_SECRET: SECRET,
   });
@@ -155,6 +157,13 @@ export const startBridge = async () => {
     },
     open,
     port,
+    /** POST to the bridge's own HTTP API, as the agent does. */
+    post: (route: string, body: object): Promise<Response> =>
+      fetch(`${api}${route}`, {
+        body: JSON.stringify(body),
+        headers: { "x-bridge-secret": SECRET },
+        method: "POST",
+      }),
     receive: (msg: WAMessage, type: "append" | "notify" = "notify") =>
       wa().deliver("messages.upsert", { messages: [msg], type }),
     sentTexts: () => sockets.flatMap((s) => s.sent.map(({ text }) => text)),

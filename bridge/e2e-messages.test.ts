@@ -1,10 +1,18 @@
 // oxlint-disable no-import-node-test, prefer-importing-vitest-globals -- run via node's built-in test runner (tsx --test), not vitest
 import assert from "node:assert/strict";
+import { renameSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 
 import type { WAMessage } from "@whiskeysockets/baileys";
 
-import { BOT, groupMessage, startBridge, waitFor } from "./e2e-harness.js";
+import {
+  BOT,
+  groupMessage,
+  MAINTAINER,
+  startBridge,
+  waitFor,
+} from "./e2e-harness.js";
 
 /** What the bridge does with the messages WhatsApp really delivers. */
 
@@ -22,6 +30,19 @@ const editOf = (original: WAMessage, text: string): WAMessage => {
       protocolMessage: { editedMessage: edit.message, key: original.key },
     },
   };
+};
+
+/** Run `work` while no transcript can be written, as on a full volume. */
+const withoutTranscripts = async (work: () => Promise<void>): Promise<void> => {
+  const dir = path.join(t.dir, "messages");
+  renameSync(dir, `${dir}.aside`);
+  writeFileSync(dir, "");
+  try {
+    await work();
+  } finally {
+    rmSync(dir);
+    renameSync(`${dir}.aside`, dir);
+  }
 };
 
 before(async () => {
@@ -168,6 +189,26 @@ test("a turn that fails leaves a short note instead of silence", async () => {
   };
   await t.receive(groupMessage(`@${BOT} doomed question`));
   assert.match(String(t.sentTexts().at(-1)), /^Something went wrong/u);
+});
+
+test("a reply that can't be recorded is still sent once, with no failure note", async () => {
+  const original = groupMessage(`@${BOT} full volume`);
+  const sent = t.sentTexts().length;
+  await withoutTranscripts(async () => {
+    await t.receive(original);
+  });
+  // The question counts as answered, so editing it asks nothing again.
+  await t.receive(editOf(original, `@${BOT} full volume?`));
+  assert.deepEqual(t.sentTexts().slice(sent), ["Pizza at 7."]);
+});
+
+test("/send reports success once delivered, even if recording fails", async () => {
+  const sent = t.sentTexts().length;
+  await withoutTranscripts(async () => {
+    const res = await t.post("/send", { jid: MAINTAINER, text: "heads up" });
+    assert.equal(res.status, 200);
+  });
+  assert.deepEqual(t.sentTexts().slice(sent), ["heads up"]);
 });
 
 test("the bot's own reply in the self-chat is never answered", async () => {
