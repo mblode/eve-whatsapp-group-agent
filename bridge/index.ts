@@ -173,6 +173,9 @@ const SHUTDOWN_DRAIN_MS = Number(process.env.SHUTDOWN_DRAIN_MS) || 8000;
 const SERVER_CLOSE_MS = 2000;
 // How long a reply waits for a dropped connection to come back.
 const RECONNECT_WAIT_MS = 20_000;
+// A message older than this is recorded but not answered, even when it arrives as
+// if it were live. Minutes, so a server clock a little off can't silence the bot.
+const STALE_AFTER_S = 5 * 60;
 // Longest pause between connection attempts.
 const RECONNECT_MAX_DELAY_MS = 60_000;
 // Give up on an attachment that stalls, so it can't hold up the chat's replies.
@@ -1231,23 +1234,50 @@ const queueAnswer = (
     }
   });
 
+// Ids of missed messages that arrived with no content. WhatsApp can resend the
+// content up to two weeks later, and does so as if the message were live.
+const missedIds = boundedSet(5000);
+
+/**
+ * Whether a message is too late to answer: one that arrived while the bridge was
+ * offline, the late content of such a message, or simply an old one. A missing
+ * timestamp counts as now, and one in the future is never old.
+ */
+const isTooLate = (msg: WAMessage, catchUp: boolean): boolean => {
+  const { id } = msg.key;
+  if (catchUp && id && !msg.message) {
+    missedIds.add(id);
+  }
+  if (catchUp || (id && missedIds.has(id))) {
+    return true;
+  }
+  const ageS = Math.round(Date.now() / 1000 - messageTs(msg));
+  if (ageS > STALE_AFTER_S) {
+    logger.info({ ageS, id }, "message too old to answer, recording only");
+    return true;
+  }
+  return false;
+};
+
 /**
  * Handle a single message from messages.upsert: record it now, then queue the
  * answer if it asks for one. Recording doesn't wait for the queue, so a message
  * sent while the bot is busy still reaches the transcript. Everything up to the
  * first await is synchronous, which keeps the queue in arrival order.
  *
- * `recordOnly` is for messages the bridge catches up on after being offline.
+ * `catchUp` marks messages the bridge receives after being offline. They are
+ * recorded and never answered (see isTooLate).
  */
 const handleUpsertMessage = async (
   raw: WAMessage,
   bot: Bot,
-  recordOnly: boolean
+  catchUp: boolean
 ): Promise<void> => {
   const msg = { ...raw, message: unwrapEphemeral(raw.message) };
+  const recordOnly = isTooLate(msg, catchUp);
   // Baileys also echoes the bot's own sends as catch-up messages; those are
   // recorded when they are sent.
-  if (recordOnly && msg.key.fromMe) {
+  if (catchUp && msg.key.fromMe) {
     return;
   }
   // Our own identities, so classifyMessage can recognise the account's
@@ -1535,12 +1565,12 @@ const handleMessagesUpsert = async (
   { messages, type }: BaileysEventMap["messages.upsert"]
 ): Promise<void> => {
   const bot = getBot(sock);
-  const recordOnly = type !== "notify" || shuttingDown;
+  const catchUp = type !== "notify" || shuttingDown;
   // inFlight is bumped synchronously so shutdown drains queued work too.
   const pending = messages.map(async (msg) => {
     inFlight += 1;
     try {
-      await handleUpsertMessage(msg, bot, recordOnly);
+      await handleUpsertMessage(msg, bot, catchUp);
     } catch (error) {
       logger.error(
         { err: error, jid: msg.key?.remoteJid },

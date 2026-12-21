@@ -107,6 +107,48 @@ test("a message that only decrypts on the second delivery is answered", async ()
   assert.equal(t.asks.length, 1);
 });
 
+test("a missed message whose text only arrives later is still not answered", async () => {
+  const missed = groupMessage(`@${BOT} asked before the restart`);
+  await t.receive({ ...missed, message: undefined }, "append");
+  // WhatsApp resends the content on its own, as if it were live.
+  await t.receive(missed, "notify");
+  assert.equal(t.asks.length, 0);
+  const rows = await t.messages();
+  assert.ok(rows.some((x) => x.includes("before the restart")));
+});
+
+test("an old message is recorded but not answered, however it arrives", async () => {
+  const old = groupMessage(`@${BOT} asked an hour ago`);
+  old.messageTimestamp = Math.floor(Date.now() / 1000) - 3600;
+  await t.receive(old);
+  assert.equal(t.asks.length, 0);
+  const rows = await t.messages();
+  assert.ok(rows.some((x) => x.includes("an hour ago")));
+});
+
+test("a live message is answered when clocks disagree or it has no time", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const [i, messageTimestamp] of [
+    now - 120,
+    now + 120,
+    now + 86_400,
+    undefined,
+    0,
+  ].entries()) {
+    const text = `clock case ${i}`;
+    const msg = { ...groupMessage(`@${BOT} ${text}`), messageTimestamp };
+    t.receive(msg);
+  }
+  await waitFor(() => t.asks.length === 5, "every live message to be answered");
+});
+
+test("an edit that arrived while offline is not answered", async () => {
+  const original = groupMessage("lunch spot", { mention: false });
+  await t.receive(original);
+  await t.receive(editOf(original, `@${BOT} lunch spot?`), "append");
+  assert.equal(t.asks.length, 0);
+});
+
 test("messages sent during a turn are recorded before it ends", async () => {
   const turn = Promise.withResolvers<string>();
   t.eve.reply = () => turn.promise;
