@@ -1,4 +1,6 @@
-import { strFromU8, unzipSync } from "fflate";
+import { inflateRawSync } from "node:zlib";
+
+import { strFromU8 } from "fflate";
 
 /**
  * Pure document-extraction helpers for the WhatsApp bridge. Given a downloaded
@@ -172,6 +174,63 @@ const MAX_DOC_TEXT_CHARS = 100_000;
  */
 const MAX_ZIP_BYTES = 32 * 1024 * 1024;
 
+const isTooLarge = (error: unknown): boolean =>
+  (error as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE";
+
+/**
+ * Read the zip entries `wanted` picks, stopping once they pass MAX_ZIP_BYTES.
+ * The cap counts the bytes really read and inflated, never the sizes the zip
+ * claims, which can be anything. Throws when the zip is damaged.
+ */
+const readZip = (
+  zip: Buffer,
+  wanted: (name: string) => boolean
+): Map<string, Buffer> => {
+  const files = new Map<string, Buffer>();
+  // The directory's own record sits at the end, before an optional comment.
+  const end = zip.lastIndexOf("PK\u0005\u0006");
+  if (end === -1) {
+    return files;
+  }
+  let budget = MAX_ZIP_BYTES;
+  let at = zip.readUInt32LE(end + 16);
+  for (let left = zip.readUInt16LE(end + 10); left > 0; left -= 1) {
+    const method = zip.readUInt16LE(at + 10);
+    const size = zip.readUInt32LE(at + 20);
+    const nameEnd = at + 46 + zip.readUInt16LE(at + 28);
+    const name = zip.toString("utf-8", at + 46, nameEnd);
+    const header = zip.readUInt32LE(at + 42);
+    at = nameEnd + zip.readUInt16LE(at + 30) + zip.readUInt16LE(at + 32);
+    if (!wanted(name)) {
+      continue;
+    }
+    const start =
+      header +
+      30 +
+      zip.readUInt16LE(header + 26) +
+      zip.readUInt16LE(header + 28);
+    const packed = zip.subarray(start, start + size);
+    if (packed.length >= budget) {
+      return files;
+    }
+    try {
+      const data =
+        method === 0
+          ? packed
+          : inflateRawSync(packed, { maxOutputLength: budget });
+      files.set(name, data);
+      // Reading input costs time too, even when it inflates to nothing.
+      budget -= Math.max(packed.length, data.length);
+    } catch (error) {
+      if (isTooLarge(error)) {
+        return files;
+      }
+      throw error;
+    }
+  }
+  return files;
+};
+
 const clampText = (text: string): string =>
   text.length > MAX_DOC_TEXT_CHARS
     ? `${text.slice(0, MAX_DOC_TEXT_CHARS)}\n…[truncated]`
@@ -179,30 +238,19 @@ const clampText = (text: string): string =>
 
 /** Decode an office container to text, or null if no readable body is found. */
 const extractOfficeText = (buf: Uint8Array, ext: string): string | null => {
-  let files: Record<string, Uint8Array>;
-  let inflated = 0;
+  let files: Map<string, Buffer>;
   try {
-    files = unzipSync(buf, {
-      // Runs before an entry is inflated: skip what we never read (images,
-      // styles), then whatever would take the total past the cap.
-      filter: ({ name, originalSize }) => {
-        if (
-          officeBodyEntries(ext, [name]).length === 0 ||
-          inflated + originalSize > MAX_ZIP_BYTES
-        ) {
-          return false;
-        }
-        inflated += originalSize;
-        return true;
-      },
-    });
+    files = readZip(
+      Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength),
+      (name) => officeBodyEntries(ext, [name]).length > 0
+    );
   } catch {
     return null;
   }
-  const entries = officeBodyEntries(ext, Object.keys(files));
+  const entries = officeBodyEntries(ext, [...files.keys()]);
   const parts: string[] = [];
   for (const name of entries) {
-    const data = files[name];
+    const data = files.get(name);
     if (!data?.length) {
       continue;
     }
