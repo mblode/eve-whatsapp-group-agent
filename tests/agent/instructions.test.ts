@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import instructions from "#instructions.js";
 
-import { failed, groupCtx, stubBridge } from "./bridge-stub.js";
+import { failed, groupCtx, inSession, stubBridge } from "./bridge-stub.js";
 
 const prompt = async (): Promise<string> => {
   const resolve = instructions.events["session.started"];
-  const result = await resolve?.({} as never, groupCtx);
+  const result = await inSession(
+    async () => await resolve?.({} as never, groupCtx)
+  );
   return JSON.stringify(result);
 };
 

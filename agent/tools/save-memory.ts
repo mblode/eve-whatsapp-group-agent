@@ -8,6 +8,7 @@ import {
   parseAdminJids,
   saveGroupMemoryRemote,
 } from "#lib/memory-internal.js";
+import { memoryWasRead } from "#lib/memory-state.js";
 import {
   groupJidFromAuth,
   senderJidFromAuth,
@@ -36,6 +37,14 @@ export default defineTool({
     );
     if (!gate.ok) {
       return { reason: gate.reason, saved: false };
+    }
+
+    if (!memoryWasRead.get()) {
+      return {
+        reason:
+          "stored memory couldn't be read for this message, so saving could overwrite facts you can't see; ask them to try again shortly",
+        saved: false,
+      };
     }
 
     const by = senderJidFromAuth(ctx.session.auth) ?? "unknown";

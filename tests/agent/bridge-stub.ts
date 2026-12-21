@@ -1,3 +1,5 @@
+import type { AsyncLocalStorage } from "node:async_hooks";
+
 import { vi } from "vitest";
 
 export const GROUP = "120000000000000001@g.us";
@@ -11,6 +13,26 @@ export const groupCtx = {
     },
   },
 } as never;
+
+/**
+ * Run `work` as one eve session, with a fresh store for `defineState`. eve has no
+ * public test helper for this, so it stands in for the container eve provides.
+ */
+export const inSession = <T>(work: () => Promise<T>): Promise<T> => {
+  const values = new Map<string, unknown>();
+  const container = {
+    ensure: (key: { name: string }, initial: () => unknown) => {
+      if (!values.has(key.name)) {
+        values.set(key.name, initial());
+      }
+      return values.get(key.name);
+    },
+    set: (key: { name: string }, value: unknown) => values.set(key.name, value),
+  };
+  const { [Symbol.for("eve.context-storage")]: storage } =
+    globalThis as unknown as Record<symbol, AsyncLocalStorage<unknown>>;
+  return storage.run(container, work);
+};
 
 /** A 400 fails without the client's retry pause. */
 export const failed = (): Response => new Response("bad", { status: 400 });

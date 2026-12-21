@@ -9,6 +9,7 @@ import {
   isAdmin,
   parseAdminJids,
 } from "#lib/memory-internal.js";
+import { memoryWasRead } from "#lib/memory-state.js";
 import {
   groupJidFromAuth,
   senderJidFromAuth,
@@ -73,6 +74,7 @@ export default defineDynamic({
       }
 
       const memory = await fetchGroupMemory(jid);
+      memoryWasRead.update(() => memory !== null);
       const admins = parseAdminJids(process.env.MEMORY_ADMIN_JIDS);
       // Either identity may match: the principal is often an opaque @lid, so
       // the phone (from senderPn) is what lines up with phone-based admin JIDs.
