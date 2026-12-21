@@ -314,7 +314,8 @@ const setPresence = async (
 // Oldest-known message per group (id + ts): the anchor for on-demand backfill.
 const anchors: Anchors = {};
 let anchorsDirty = false;
-// Message ids already backfilled this process, so a re-sync doesn't re-store.
+// Message ids whose content history sync stored this process, so neither a
+// re-sync nor the message itself arriving stores it again.
 const historySeen = boundedSet(100_000);
 
 /**
@@ -543,8 +544,12 @@ const updateAnchor = (jid: string, msg: WAMessage): void => {
   }
 };
 
-/** Dedup a history message id; false if this process or a live event recorded it. */
-const dedupeHistoryMsgId = (msgId: string | null | undefined): boolean => {
+/**
+ * Dedup a history message; false if this process or a live event recorded it.
+ * One with no content yet isn't marked, so the content is stored when it comes.
+ */
+const dedupeHistoryMessage = (msg: WAMessage): boolean => {
+  const msgId = msg.key?.id;
   // no id → can't dedup, allow through
   if (!msgId) {
     return true;
@@ -552,7 +557,9 @@ const dedupeHistoryMsgId = (msgId: string | null | undefined): boolean => {
   if (historySeen.has(msgId) || processedIds.has(msgId)) {
     return false;
   }
-  historySeen.add(msgId);
+  if (msg.message) {
+    historySeen.add(msgId);
+  }
   return true;
 };
 
@@ -639,7 +646,7 @@ const recordHistoryMessage = async (raw: WAMessage): Promise<void> => {
   }
 
   const msgId = msg.key?.id;
-  if (!dedupeHistoryMsgId(msgId)) {
+  if (!dedupeHistoryMessage(msg)) {
     return;
   }
 
@@ -1349,17 +1356,20 @@ const handleUpsertMessage = async (
   // Capture every message into the buffer (powers recap + resources)
   // BEFORE any reply gating, so the transcript stays complete even for
   // DMs we won't answer. Caption-less media records as its typed placeholder.
-  const recorded = recordInboundMessage(
-    jid,
-    msg,
-    msgId,
-    sender,
-    senderName,
-    ts,
-    surface,
-    text,
-    placeholder
-  );
+  const recorded =
+    msgId && historySeen.has(msgId)
+      ? Promise.resolve()
+      : recordInboundMessage(
+          jid,
+          msg,
+          msgId,
+          sender,
+          senderName,
+          ts,
+          surface,
+          text,
+          placeholder
+        );
   if (recordOnly) {
     await recorded;
     return;
@@ -1590,6 +1600,9 @@ const handleHistorySet = async ({
       // oxlint-disable-next-line no-await-in-loop -- sequential: history messages must be stored in order
       await recordHistoryMessage(msg);
     } catch (error) {
+      if (msg.key?.id) {
+        historySeen.delete(msg.key.id);
+      }
       logger.warn({ error }, "failed to record history message");
     }
   }

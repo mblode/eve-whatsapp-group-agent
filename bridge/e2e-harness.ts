@@ -146,6 +146,13 @@ export const startBridge = async () => {
     connections,
     dir,
     eve,
+    /** Deliver messages as part of a history sync. */
+    history: (messages: WAMessage[]) =>
+      wa().deliver("messaging-history.set", {
+        chats: [],
+        contacts: [],
+        messages,
+      }),
     /** The stored transcript of a chat, as the agent reads it. */
     messages: async (jid: string = GROUP): Promise<string[]> => {
       const res = await fetch(

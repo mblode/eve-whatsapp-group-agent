@@ -191,6 +191,37 @@ test("a turn that fails leaves a short note instead of silence", async () => {
   assert.match(String(t.sentTexts().at(-1)), /^Something went wrong/u);
 });
 
+test("a message in both the history sync and the catch-up is stored once", async () => {
+  const count = async (text: string) => {
+    const rows = await t.messages();
+    return rows.filter((x) => x.includes(text)).length;
+  };
+  const synced = groupMessage("in both places", { mention: false });
+  await t.history([synced]);
+  await t.receive(synced, "append");
+  assert.equal(await count("in both places"), 1);
+
+  // The sync can carry a message before its content is readable.
+  const empty = groupMessage("readable later", { mention: false });
+  await t.history([{ ...empty, message: undefined }]);
+  await t.receive(empty, "append");
+  await t.history([empty]);
+  assert.equal(await count("readable later"), 1);
+
+  // Nor may a sync that failed to store it.
+  const unstored = groupMessage("sync hit a full volume", { mention: false });
+  await withoutTranscripts(() => t.history([unstored]));
+  await t.receive(unstored, "append");
+  assert.equal(await count("sync hit a full volume"), 1);
+
+  // A sync must not cost a live question its answer.
+  const live = groupMessage(`@${BOT} synced and live`);
+  await t.history([live]);
+  await t.receive(live);
+  assert.equal(await count("synced and live"), 1);
+  assert.equal(t.asks.length, 1);
+});
+
 test("a reply that can't be recorded is still sent once, with no failure note", async () => {
   const original = groupMessage(`@${BOT} full volume`);
   const sent = t.sentTexts().length;
