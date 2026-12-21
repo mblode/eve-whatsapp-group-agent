@@ -58,7 +58,7 @@ By default the bot only replies in a group when it is **@-mentioned**, so it isn
 
 An image shared with the bot (in a DM, or with a caption that @mentions it in a group) is downloaded and forwarded so the bot can see it. PDFs, office files and text files work the same way, and voice notes are transcribed when `OPENAI_API_KEY` is set (in practice in DMs, since a voice note can't carry an @mention). Video is logged as a placeholder only. See `VISION_ENABLED` below.
 
-Messages that arrive while the bridge is offline are recorded when it reconnects, so recaps and search stay complete, but they are never answered.
+Messages that arrive while the bridge is offline are recorded when it reconnects, so recaps and search stay complete, but they are never answered. The same goes for any message that is more than five minutes old when it arrives.
 
 `TRIGGER_MODE` applies to **groups**. A 1:1 DM is always treated as addressed to the bot, but the bot only **replies** to DMs from members — the phone whitelist derived from `bridge/members.ts` (see `whitelist.ts`). DMs from non-members are still logged to the transcript — they just get no reply. An empty roster means no DM gets a reply (other than the bot's own self-chat), so add your members first.
 
@@ -98,6 +98,16 @@ The bridge needs a long-running host (it holds a WhatsApp socket), so it runs on
    - `PORT` is provided by Railway automatically; the HTTP API binds to it. After deploy, **Generate Domain** (see _Pointing the agent at the bridge_ above) and set `BRIDGE_URL` on Vercel to the public domain.
 4. **Deploy**, open the deploy **logs**, and scan the QR (or read the pairing code). The volume keeps you logged in across future deploys. If the device is ever unlinked from the phone, the bridge sets the old login aside as `<AUTH_DIR>.logged-out-<time>` and logs a new QR; delete the old folder once you've paired again.
 5. In WhatsApp, **add the burner number to the group** and @mention it.
+
+### Upgrading an older copy
+
+The bridge now starts from `main.ts`. If you set your own start command (in Railway's settings, a Dockerfile, a process manager or anywhere else) and it runs `index.ts`, change it to:
+
+```bash
+node --import tsx main.ts
+```
+
+`index.ts` only exports the bridge now, so running it directly starts the HTTP API but never connects to WhatsApp. Run `node` itself rather than `npm start`, which doesn't pass on the stop signal and so skips the clean shutdown. Your login and stored data carry over as they are.
 
 ## eve side (Vercel)
 
