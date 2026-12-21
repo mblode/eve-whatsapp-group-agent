@@ -36,7 +36,7 @@ const bridgeTimeoutMs = (): number => {
  * 5xx from a Railway bridge that's reconnecting/restarting) gets one quick retry
  * before we let the caller's `catch` degrade the turn. 4xx (a real client/auth
  * problem) and an explicit non-retryable signal fail fast. This is the agent→
- * bridge mirror of the bridge→agent backoff in `bridge/index.js`.
+ * bridge mirror of the bridge→agent backoff in `bridge/index.ts`.
  */
 const withRetry = async <T>(attempt: () => Promise<T>): Promise<T> => {
   try {

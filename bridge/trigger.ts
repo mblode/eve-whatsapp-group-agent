@@ -5,7 +5,7 @@ import type { proto } from "@whiskeysockets/baileys";
  * the bot's identity, and its WhatsApp contextInfo, decide whether the bot
  * should reply and return the cleaned text (or null to stay silent).
  *
- * Kept separate from index.js so it can be unit-tested without booting the
+ * Kept separate from index.ts so it can be unit-tested without booting the
  * Baileys socket or requiring the runtime env vars.
  */
 

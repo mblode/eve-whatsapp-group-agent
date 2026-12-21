@@ -3,15 +3,15 @@
 An AI agent that lives in a WhatsApp group and replies when @mentioned, built on the **eve** framework. Two deployables:
 
 - **`agent/`** — the eve agent (TypeScript), deploys to Vercel. Tools, channels and instructions are files under `agent/`.
-- **`bridge/`** — a Baileys WhatsApp ↔ agent bridge (TypeScript run via tsx, Node >=20), deploys to Railway. A **separate npm package** with its own tsconfig and tests; not covered by the root tsgo or vitest.
+- **`bridge/`** — a Baileys WhatsApp ↔ agent bridge (TypeScript run via tsx, Node >=24), deploys to Railway. A **separate npm package** with its own tsconfig and tests; not covered by the root tsc or vitest.
 
 Before writing agent code, read the relevant guide in `node_modules/eve/docs/` (channels, tools, schedules, evals). New here? Start with `docs/build-your-own-whatsapp-agent.md`.
 
-Install both packages first: `npm install` (root, Node 24) and `cd bridge && npm install` (bridge, Node >=20).
+Install both packages first: `npm install` (root, Node 24) and `cd bridge && npm install` (bridge, Node >=24).
 
 - `npm run dev` — eve dev TUI (hot-reloads the agent)
 - `npm test` — vitest unit tests (`agent/**/*.test.ts`, `tests/**/*.test.ts`)
-- `npm run typecheck` — tsgo (agent, evals, scripts, tests)
+- `npm run typecheck` — tsc (agent, evals, scripts, tests)
 - `npm run check` — lint + format (ultracite); pre-commit auto-runs `ultracite fix`
 - `npm run test:evals` — eve eval (LLM-judged); needs AI Gateway creds, skips without them
 - `npm run build` — eve build (Vercel output)
@@ -39,5 +39,5 @@ Tools are thin and follow one shape — keep real logic in `agent/lib/`:
 - Tools auto-register from `agent/tools/*.ts` (filename = tool name); same for `agent/channels/` and `agent/schedules/`. No manual wiring — adding a file is enough.
 - WhatsApp replies are plain text. `agent/lib/format-reply.ts` (`cleanReply`) normalises Markdown→WhatsApp on the way out: bold is a single `*` (never `**`), no headings/tables/em dashes. Don't hand-roll formatting in tools.
 - Import aliases: `#*` → `agent/*`, `#data/*` → `agent/lib/data/*` (package.json `imports`). Import `#lib/...`, `#data/...` with a `.js` extension on the path.
-- Evals live in `evals/` and run via `eve eval`, NOT vitest. vitest excludes `evals/**`, `.eve/**`, and `bridge/**` (see `vitest.config.ts`) — keep new bridge tests as `node --test`.
+- Evals live in `evals/` and run via `eve eval`, NOT vitest. vitest excludes `evals/**`, `.eve/**`, and `bridge/**` (see `vitest.config.ts`) — keep new bridge tests on `node:test`, run by `tsx --test`.
 - Agent ↔ bridge calls are HTTP guarded by `WHATSAPP_BRIDGE_SECRET` (shared on both sides). Memory writes are admin-gated by JID (`MEMORY_ADMIN_JIDS`). Feature requests / bug reports route through the `report-feature-request` tool → bridge `POST /report` → a DM to `MAINTAINER_JID` (set on the bridge).
