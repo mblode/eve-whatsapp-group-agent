@@ -1,7 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { toArchiveDate } from "#lib/live-tail.js";
 import type { ReactedMessage } from "#lib/reactions.js";
-import { dedupTop, topKey } from "#tools/get-reactions.js";
+import getReactions, { dedupTop, topKey } from "#tools/get-reactions.js";
+
+import { groupCtx, stubBridge } from "../bridge-stub.js";
+
+const T = 1_750_000_000;
+const archive = vi.hoisted(() => ({ rows: [] as unknown[] }));
+vi.mock(import("#lib/chat-archive.js"), async (original) => ({
+  ...(await original()),
+  loadArchive: () => archive.rows as never,
+}));
 
 const msg = (over: Partial<ReactedMessage>): ReactedMessage => ({
   emojis: { "🔥": over.reactions ?? 1 },
@@ -54,5 +64,43 @@ describe("get-reactions dedupTop", () => {
       msg({ date: "1/3/2025", from: "Alice", text: "gn" }),
     ]);
     expect(map.size).toBe(3);
+  });
+});
+
+const run = async (reactions: unknown[], messages: unknown[]) => {
+  stubBridge((path) => (path === "/reactions" ? { reactions } : { messages }));
+  return await getReactions.execute({}, groupCtx);
+};
+
+describe("get-reactions merge", () => {
+  afterEach(() => {
+    archive.rows = [];
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("counts a message that is both baked and live once", async () => {
+    // Longer than the display limit, so both copies are cut to the same text.
+    const text = "x".repeat(300);
+    archive.rows = [
+      { r: [{ e: "🔥", n: 2 }], s: "Alice", t: toArchiveDate(T), x: text },
+    ];
+    const res = await run(
+      ["1", "2", "3"].map((s) => ({ emoji: "🔥", s, t: T, target: "m1" })),
+      [{ id: "m1", n: "Alice", s: "9", t: T, x: text }]
+    );
+    expect(res.top).toHaveLength(1);
+    expect(res.top[0].reactions).toBe(3);
+    expect(res.byEmoji).toStrictEqual({ "🔥": 3 });
+    expect(res.totalReactions).toBe(3);
+  });
+
+  it("keeps reactions to different unbuffered messages apart", async () => {
+    const res = await run(
+      ["m1", "m2"].map((target) => ({ emoji: "👍", s: "1", t: T, target })),
+      []
+    );
+    expect(res.top).toHaveLength(2);
+    expect(res.totalReactions).toBe(2);
   });
 });

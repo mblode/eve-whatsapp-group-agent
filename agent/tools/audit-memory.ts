@@ -66,7 +66,10 @@ export default defineTool({
 
         const memory = memoryRes.memory ?? {};
         const history = historyRes.history ?? [];
-        const messages = messagesRes.messages ?? [];
+        // The bot's own replies sit in the same buffer; it isn't a member.
+        const messages = (messagesRes.messages ?? []).filter(
+          (m) => m.role !== "assistant"
+        );
         const recentSenders = tallySenders(messages);
 
         const { score, metrics } = memoryHealth({

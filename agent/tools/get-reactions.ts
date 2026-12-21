@@ -8,14 +8,12 @@ import {
   aggregateByTarget,
   buildNameMap,
   summariseBakedReactions,
-  tallyByEmoji,
   topReactors,
 } from "#lib/reactions.js";
 import type {
   RawMessage,
   RawReaction,
   ReactedMessage,
-  ReactorCount,
 } from "#lib/reactions.js";
 import { groupJidFromAuth } from "#lib/session.js";
 
@@ -62,6 +60,54 @@ export const dedupTop = (
   return byKey;
 };
 
+/**
+ * Fold live reactions into the baked summary. A message that is both baked and
+ * live (the recent overlap) is listed once, at its higher count, and only adds
+ * what the archive missed to the emoji tally.
+ */
+const mergeLive = (
+  baked: { byEmoji: Record<string, number>; ranked: ReactedMessage[] },
+  messages: RawMessage[],
+  reactions: RawReaction[]
+): { byEmoji: Record<string, number>; rows: ReactedMessage[] } => {
+  const byEmoji = { ...baked.byEmoji };
+  // Truncated up front so baked and live rows compare equal in topKey.
+  const bakedRows = baked.ranked.map((m) => ({
+    ...m,
+    text: truncateText(m.text),
+  }));
+  const bakedByKey = dedupTop(bakedRows);
+  const byId = new Map(messages.filter((m) => m.id).map((m) => [m.id, m]));
+  const liveRows: ReactedMessage[] = [];
+  // Reactions to messages the bridge no longer holds. They have no text or
+  // author to compare, so each stays a row of its own.
+  const unbuffered: ReactedMessage[] = [];
+  for (const [target, agg] of aggregateByTarget(reactions)) {
+    const m = byId.get(target);
+    const row: ReactedMessage = {
+      // Convert the bridge's unix-seconds `t` to the archive D/M/YYYY shape
+      // so the dedup key lines up with baked rows' dates.
+      date: m ? toArchiveDate(m.t) : undefined,
+      emojis: agg.emojis,
+      from: m?.n || m?.s || "unknown",
+      reactions: agg.count,
+      text: m ? truncateText(m.x) : "(message not buffered)",
+    };
+    (m ? liveRows : unbuffered).push(row);
+    const known = m ? bakedByKey.get(topKey(row)) : undefined;
+    for (const [e, n] of Object.entries(agg.emojis)) {
+      const extra = n - (known?.emojis[e] ?? 0);
+      if (extra > 0) {
+        byEmoji[e] = (byEmoji[e] ?? 0) + extra;
+      }
+    }
+  }
+  return {
+    byEmoji,
+    rows: [...dedupTop([...bakedRows, ...liveRows]).values(), ...unbuffered],
+  };
+};
+
 export default defineTool({
   description:
     "Emoji reactions on group messages: the most-reacted messages (with text + author), a per-emoji tally, and who reacts most (live). Merges the deep baked history with recent live reactions. Use for 'most liked / most reacted message', 'top reactions', 'what landed', or 'who reacts most'. Best-effort coverage, so absence means 'not captured', not 'nobody reacted'.",
@@ -70,27 +116,13 @@ export default defineTool({
 
     // Base: reactions baked into the embedded archive. Works without the bridge.
     const baked = summariseBakedReactions(loadArchive());
-    const byEmoji: Record<string, number> = { ...baked.byEmoji };
-    // Dedup the merged top so a message that's both baked and live (the recent
-    // overlap) isn't listed twice; see {@link dedupTop}/{@link topKey}.
-    const topByKey = new Map<string, ReactedMessage>();
-    const addTop = (m: ReactedMessage): void => {
-      const key = topKey(m);
-      const prev = topByKey.get(key);
-      if (!prev || m.reactions > prev.reactions) {
-        topByKey.set(key, m);
-      }
-    };
-    for (const m of baked.ranked) {
-      addTop({ ...m, text: truncateText(m.text) });
-    }
-
-    let topReactorsList: ReactorCount[] = [];
+    let reactions: RawReaction[] = [];
+    let messages: RawMessage[] = [];
     let liveError: string | undefined;
     const jid = groupJidFromAuth(ctx.session.auth);
     if (bridgeConfigured() && jid) {
       try {
-        const [{ reactions }, { messages }] = await Promise.all([
+        const [liveReactions, liveMessages] = await Promise.all([
           bridgeGet<{ reactions: RawReaction[] }>(
             `/reactions?group=${encodeURIComponent(jid)}&n=5000`
           ),
@@ -98,34 +130,15 @@ export default defineTool({
             `/messages?group=${encodeURIComponent(jid)}&n=2000`
           ),
         ]);
-        for (const [e, n] of Object.entries(tallyByEmoji(reactions))) {
-          byEmoji[e] = (byEmoji[e] ?? 0) + n;
-        }
-        topReactorsList = topReactors(reactions, buildNameMap(messages), limit);
-        const byId = new Map<string, RawMessage>();
-        for (const m of messages) {
-          if (m.id) {
-            byId.set(m.id, m);
-          }
-        }
-        for (const [target, agg] of aggregateByTarget(reactions)) {
-          const m = byId.get(target);
-          addTop({
-            // Convert the bridge's unix-seconds `t` to the archive D/M/YYYY shape
-            // so the dedup key lines up with baked rows' dates.
-            date: typeof m?.t === "number" ? toArchiveDate(m.t) : undefined,
-            emojis: agg.emojis,
-            from: m?.n || m?.s || "unknown",
-            reactions: agg.count,
-            text: m ? truncateText(m.x) : "(message not buffered)",
-          });
-        }
+        reactions = liveReactions.reactions ?? [];
+        messages = liveMessages.messages ?? [];
       } catch (error) {
         liveError = String(error);
       }
     }
 
-    const top = [...topByKey.values()]
+    const { byEmoji, rows } = mergeLive(baked, messages, reactions);
+    const top = rows
       .toSorted((a, b) => b.reactions - a.reactions)
       .slice(0, limit);
     const totalReactions = Object.values(byEmoji).reduce((a, b) => a + b, 0);
@@ -140,7 +153,7 @@ export default defineTool({
       byEmoji,
       liveError,
       top,
-      topReactors: topReactorsList,
+      topReactors: topReactors(reactions, buildNameMap(messages), limit),
       totalReactions,
     };
   },
