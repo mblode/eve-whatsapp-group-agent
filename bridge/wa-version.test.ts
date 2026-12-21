@@ -8,6 +8,11 @@ import { resolveWaVersion } from "./wa-version.js";
 
 const version: WAVersion = [2, 3000, 1];
 
+const found = () => Promise.resolve({ isLatest: true, version });
+
+const failed = () =>
+  Promise.resolve({ error: new Error("offline"), isLatest: false, version });
+
 const recorder = () => {
   const warnings: unknown[] = [];
   return {
@@ -18,16 +23,13 @@ const recorder = () => {
 
 test("uses the version a successful lookup found", async () => {
   const { logger, warnings } = recorder();
-  const lookup = () => Promise.resolve({ isLatest: true, version });
-  assert.deepEqual(await resolveWaVersion(lookup, logger), version);
+  assert.deepEqual(await resolveWaVersion(found, logger), version);
   assert.equal(warnings.length, 0);
 });
 
 test("says so when the lookup failed instead of passing its pin off as current", async () => {
   const { logger, warnings } = recorder();
-  const lookup = () =>
-    Promise.resolve({ error: new Error("offline"), isLatest: false, version });
-  assert.equal(await resolveWaVersion(lookup, logger), undefined);
+  assert.equal(await resolveWaVersion(failed, logger), undefined);
   assert.equal(warnings.length, 1);
 });
 

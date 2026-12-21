@@ -199,6 +199,31 @@ const trimFileUnlocked = async (
   }
 };
 
+const readLast = async <T>(
+  dir: string,
+  jid: string,
+  n: number
+): Promise<T[]> => {
+  const file = path.join(dir, `${safe(jid)}.jsonl`);
+  try {
+    const contents = await readFile(file, "utf-8");
+    return byTime(parseLines<T>(contents)).slice(-n);
+  } catch {
+    return [];
+  }
+};
+
+/** Read the whole JSONL file for a jid (used by /export for reingest). */
+const readAll = async <T>(dir: string, jid: string): Promise<T[]> => {
+  const file = path.join(dir, `${safe(jid)}.jsonl`);
+  try {
+    const contents = await readFile(file, "utf-8");
+    return byTime(parseLines<T>(contents));
+  } catch {
+    return [];
+  }
+};
+
 export const createStore = (
   dataDir: string,
   { cap = 2000, messagesCap = cap, reactionsCap = cap }: StoreOptions = {}
@@ -234,31 +259,6 @@ export const createStore = (
         appendsSinceTrim.set(file, n);
       }
     });
-  };
-
-  const readLast = async <T>(
-    dir: string,
-    jid: string,
-    n: number
-  ): Promise<T[]> => {
-    const file = path.join(dir, `${safe(jid)}.jsonl`);
-    try {
-      const contents = await readFile(file, "utf-8");
-      return byTime(parseLines<T>(contents)).slice(-n);
-    } catch {
-      return [];
-    }
-  };
-
-  /** Read the whole JSONL file for a jid (used by /export for reingest). */
-  const readAll = async <T>(dir: string, jid: string): Promise<T[]> => {
-    const file = path.join(dir, `${safe(jid)}.jsonl`);
-    try {
-      const contents = await readFile(file, "utf-8");
-      return byTime(parseLines<T>(contents));
-    } catch {
-      return [];
-    }
   };
 
   /**
